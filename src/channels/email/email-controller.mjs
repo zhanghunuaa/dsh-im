@@ -21,6 +21,7 @@ import {
   EMAIL_PROVIDERS,
   EmailConfigStore,
   deriveEmailBotIdentity,
+  isSiteTlsInsecureHost,
   maskEmailBotId,
   normalizeEmailAddress,
   normalizeEmailAccessPolicy,
@@ -164,7 +165,8 @@ export class EmailController {
    * producing a bot that never receives mail. */
   async bindMailbox({
     address, password, accessToken, refreshToken, provider, transport,
-    imapHost, imapPort, smtpHost, smtpPort, allowedSenders,
+    imapHost, imapPort, smtpHost, smtpPort, allowedSenders, rejectUnauthorized,
+    loginUser,
   } = {}) {
     if (this.#closed) throw new Error(`${EMAIL_DESCRIPTOR.label} controller is closed`);
     const normalizedAddress = normalizeEmailAddress(address);
@@ -194,6 +196,8 @@ export class EmailController {
         smtpHost: smtpHost || preset?.smtpHost,
         smtpPort: smtpPort ?? preset?.smtpPort ?? 465,
       } : {}),
+      // Site addition: keep the per-mailbox TLS opt-out across a re-bind.
+      ...(rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
       allowedSenders: normalizeEmailAccessPolicy({ allowedSenders }).allowedSenders,
     };
     if (needsHosts && (!security.imapHost || !security.smtpHost)) {
@@ -208,12 +212,28 @@ export class EmailController {
       // resolve() returns a wrapper; the plain secret lives on .value.
       const previousResult = await atConnectionStage('credential.read', () => this.#credentials.resolve(identity.tokenRef), 'credential-store');
       const previousCredential = previousResult?.value;
+      // Site addition: a brand-new bind has no stored TLS opt-out, so consult
+      // the site host list; an existing mailbox keeps its flag only while it
+      // still points at the same IMAP host.
+      const siteTlsInsecure = isSiteTlsInsecureHost(security.imapHost);
+      const keepTlsOptOut = previousConfig?.rejectUnauthorized === false
+        && String(previousConfig?.imapHost ?? '').trim().toLowerCase()
+          === String(security.imapHost ?? '').trim().toLowerCase();
+      const effectiveLoginUser = typeof loginUser === 'string' && loginUser.trim()
+        ? loginUser.trim()
+        : (typeof previousConfig?.loginUser === 'string' ? previousConfig.loginUser : undefined);
       const probe = this.#createTransport({
         address: normalizedAddress,
         ...(credential.password ? { password: credential.password } : {}),
         ...(credential.accessToken ? { accessToken: credential.accessToken } : {}),
         ...(credential.refreshToken ? { refreshToken: credential.refreshToken } : {}),
         ...security,
+        // Site addition: the settings dialog never sends the TLS opt-out, so a
+        // re-bind of an already-trusted mailbox must reuse the stored value or
+        // the password probe fails on the same self-signed certificate.
+        ...(rejectUnauthorized === false || siteTlsInsecure || keepTlsOptOut
+          ? { rejectUnauthorized: false } : {}),
+        ...(effectiveLoginUser ? { loginUser: effectiveLoginUser } : {}),
       });
       try {
         await probe.connect();
@@ -231,6 +251,11 @@ export class EmailController {
         createdAt: previousConfig?.createdAt ?? new Date().toISOString(),
         connectedAt: new Date().toISOString(),
         ...security,
+        // Site addition: keep an existing per-mailbox TLS opt-out across a
+        // re-bind triggered from the settings dialog.
+        ...(rejectUnauthorized === false || siteTlsInsecure || keepTlsOptOut
+          ? { rejectUnauthorized: false } : {}),
+        ...(effectiveLoginUser ? { loginUser: effectiveLoginUser } : {}),
       };
       await atConnectionStage('credential.save', () => this.#credentials.set(identity.tokenRef, JSON.stringify(credential)), 'credential-store');
       try {
@@ -289,6 +314,15 @@ export class EmailController {
       if (update.imapPort !== undefined) next.imapPort = update.imapPort;
       if (update.smtpHost !== undefined) next.smtpHost = update.smtpHost;
       if (update.smtpPort !== undefined) next.smtpPort = update.smtpPort;
+      // Site addition: a settings save can toggle the per-mailbox TLS opt-out.
+      if (update.loginUser !== undefined) {
+        if (typeof update.loginUser === 'string' && update.loginUser.trim()) next.loginUser = update.loginUser.trim();
+        else delete next.loginUser;
+      }
+      if (update.rejectUnauthorized !== undefined) {
+        if (update.rejectUnauthorized === false) next.rejectUnauthorized = false;
+        else delete next.rejectUnauthorized;
+      }
       if (update.allowedSenders !== undefined) {
         next.allowedSenders = normalizeEmailAccessPolicy({ allowedSenders: update.allowedSenders }).allowedSenders;
       }

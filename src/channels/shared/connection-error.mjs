@@ -33,6 +33,20 @@ export function connectionErrorChain(error) {
   return { chain, truncated: queue.some(e => e && typeof e === 'object' && !seen.has(e)) || chain.some(e => Array.isArray(e.errors) && e.errors.length > 16) };
 }
 
+/**
+ * Site addition: IMAP/SMTP servers reject bad credentials with an error that
+ * carries no numeric/text code (imapflow sets authenticationFailed + responseText
+ * and Exchange answers "AUTHENTICATE failed." without a tagged reply code), so
+ * the diagnostic reported "unknown" for what is really an auth rejection.
+ */
+function authRejectionReason(error) {
+  if (!error || typeof error !== 'object') return undefined;
+  if (error.authenticationFailed === true) return 'AUTHENTICATIONFAILED';
+  const text = String(error.responseText ?? '') + ' ' + String(error.response ?? '') + ' ' + String(error.message ?? '');
+  return /(?:AUTHENTICATE|LOGIN)\s+failed|Authentication\s+unsuccessful|authentication\s+failed|Invalid\s+credentials/i.test(text)
+    ? 'AUTHENTICATIONFAILED' : undefined;
+}
+
 export function extractConnectionEvidence(error) {
   const { chain, truncated } = connectionErrorChain(error);
   const errors = chain.map(e => ({
@@ -44,7 +58,7 @@ export function extractConnectionEvidence(error) {
     }),
     ...normalizeDiagnosticDetails({
       // DOMException TimeoutError has a numeric legacy code; its name is authoritative.
-      reason: OWNED_REASONS[e.code] ?? (e.name === 'TimeoutError' ? 'timeout' : e.code ?? (e instanceof SyntaxError ? 'invalid-json' : undefined)),
+      reason: OWNED_REASONS[e.code] ?? (e.name === 'TimeoutError' ? 'timeout' : e.code ?? authRejectionReason(e) ?? (e instanceof SyntaxError ? 'invalid-json' : undefined)),
       httpStatus: e.status ?? e.statusCode ?? e.response?.status,
       providerCode: e.providerCode,
     }),

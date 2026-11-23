@@ -433,6 +433,12 @@ export class EmailRuntime {
           imapPort: this.#config.imapPort,
           smtpHost: this.#config.smtpHost,
           smtpPort: this.#config.smtpPort,
+          // Site addition: forward the stored per-mailbox TLS opt-out to the
+          // transport; without this the flag never reaches ImapFlow/nodemailer.
+          ...(this.#config.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
+          // Site addition: authenticate with the Exchange logon name when the
+          // mailbox address is only a proxy address of that account.
+          ...(this.#config.loginUser ? { loginUser: this.#config.loginUser } : {}),
           mailbox: this.#config.mailbox ?? EMAIL_CLIENT_DEFAULTS.mailbox,
         },
         signal: this.#abortController.signal,

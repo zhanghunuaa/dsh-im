@@ -34,6 +34,19 @@ export const EMAIL_TRANSPORTS = Object.freeze({
 
 export const DEFAULT_EMAIL_TRANSPORT = 'imap-smtp';
 
+/**
+ * Site addition: internal mail servers whose certificate cannot be validated
+ * from the Electron runtime (self-signed leaf; BoringSSL refuses CA pinning and
+ * NODE_EXTRA_CA_CERTS). A first-time bind carries no stored opt-out yet, so the
+ * password probe consults this list instead of failing on the certificate.
+ */
+export const SITE_TLS_INSECURE_EMAIL_HOSTS = Object.freeze(['exchange01.getein.cn']);
+
+export function isSiteTlsInsecureHost(host) {
+  const value = typeof host === 'string' ? host.trim().toLowerCase() : '';
+  return value !== '' && SITE_TLS_INSECURE_EMAIL_HOSTS.includes(value);
+}
+
 /** Normalize a transport key, defaulting to the standard IMAP/SMTP one. */
 export function normalizeEmailTransport(value) {
   const key = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -114,7 +127,7 @@ function normalizeEmailBotExtension(value) {
   const provider = typeof value.provider === 'string' ? value.provider.trim() : undefined;
   const present = [
     'transport', 'provider', 'imapHost', 'imapPort', 'smtpHost', 'smtpPort',
-    'allowedSenders',
+    'allowedSenders', 'rejectUnauthorized', 'loginUser',
   ];
   if (!present.some((key) => Object.hasOwn(value, key))) return {};
   const preset = EMAIL_PROVIDERS[provider] ?? null;
@@ -126,6 +139,15 @@ function normalizeEmailBotExtension(value) {
     return {
       ...(transport ? { transport } : {}),
       ...(provider ? { provider } : {}),
+      // Site addition: an internal Exchange server presents a self-signed
+      // certificate that Electron (BoringSSL) refuses to trust or pin, so the
+      // IMAP/SMTP transports already accept a per-mailbox opt-out. Persist it
+      // here or the config normalizer drops the flag on every load.
+      ...(value.rejectUnauthorized === false ? { rejectUnauthorized: false } : {}),
+      // Site addition: Exchange logon name (sAMAccountName / DOMAIN\user) can
+      // differ from the mailbox address the channel is known by.
+      ...(typeof value.loginUser === 'string' && value.loginUser.trim()
+        ? { loginUser: value.loginUser.trim().slice(0, 255) } : {}),
       imapHost: normalizeHost(value.imapHost, 'imapHost') ?? preset?.imapHost,
       imapPort: normalizePort(value.imapPort, preset?.imapPort ?? 993, 'imapPort'),
       smtpHost: normalizeHost(value.smtpHost, 'smtpHost') ?? preset?.smtpHost,

@@ -1,4 +1,8 @@
 import { t } from './i18n.mjs';
+import {
+  DEFAULT_CONTINUOUS_INPUT_SETTINGS,
+  normalizeContinuousInputLimits,
+} from './continuous-input-policy.mjs';
 
 // Continuous input (the ready/go protocol) is the WeCom-specific sibling of
 // ./batch-input.mjs. The difference that matters:
@@ -17,9 +21,12 @@ import { t } from './i18n.mjs';
 // The state machine mirrors BatchInputManager deliberately: same phases
 // (idle/collecting/submitting), same "complete/fail keeps the batch on a retry"
 // contract, so the bridge can settle both managers through one code path.
-export const CONTINUOUS_INPUT_MESSAGE_LIMIT = 50;
-export const CONTINUOUS_INPUT_IMAGE_LIMIT = 8;
-export const CONTINUOUS_INPUT_FILE_LIMIT = 8;
+// The runtime caps are editable in the plugin's 通用设置 and live in
+// ./continuous-input-policy.mjs. These constants stay exported as the
+// out-of-the-box defaults for tests and for callers that need a baseline.
+export const CONTINUOUS_INPUT_MESSAGE_LIMIT = DEFAULT_CONTINUOUS_INPUT_SETTINGS.messageLimit;
+export const CONTINUOUS_INPUT_IMAGE_LIMIT = DEFAULT_CONTINUOUS_INPUT_SETTINGS.imageLimit;
+export const CONTINUOUS_INPUT_FILE_LIMIT = DEFAULT_CONTINUOUS_INPUT_SETTINGS.fileLimit;
 
 const READY_TEXT = 'ready';
 const GO_TEXT = 'go';
@@ -29,23 +36,43 @@ const CANCEL_TEXT = 'cancel';
 const SEND_COMMAND = /^\/send$/iu;
 const CANCEL_COMMAND = /^\/cancel$/iu;
 const BATCH_COMMAND = /^\/batch$/iu;
+// "ready new" / "ready same" switch the session mode for one batch without a
+// detour through the settings page. They stay exact matches like the bare
+// words, so "ready now" or "ready fresh content" remain ordinary messages.
+const READY_NEW_SESSION = /^ready[\s_-]+(new|fresh|新|新会话)$/iu;
+const READY_SAME_SESSION = /^ready[\s_-]+(same|keep|current|当前|当前会话|沿用)$/iu;
 
 function result(kind, message, extra = {}) {
   return { handled: true, kind, ...(message ? { message } : {}), ...extra };
 }
 
 /**
- * The ready/go marker carried by one message. Matching is exact (after
+ * Parse one message into a ready/go command. Matching is exact (after
  * trimming) and case-insensitive, so "go ahead" or "ready?" stay ordinary
  * messages and only the bare words switch modes.
+ *
+ * The ready word also accepts a one-batch session override:
+ *
+ *   ready new / ready fresh / ready 新会话   -> force a new Session
+ *   ready same / ready keep / ready 当前会话 -> keep the bound Session
+ *
+ * The returned newSession is undefined when the message carries no override,
+ * which means "whatever the operator setting says".
  */
-export function readyGoMarker(text) {
+export function parseReadyGoCommand(text) {
   if (typeof text !== 'string') return null;
   const normalized = text.trim().toLowerCase();
   if (normalized === READY_TEXT || normalized === GO_TEXT || normalized === CANCEL_TEXT) {
-    return normalized;
+    return { marker: normalized };
   }
+  if (READY_NEW_SESSION.test(normalized)) return { marker: READY_TEXT, newSession: true };
+  if (READY_SAME_SESSION.test(normalized)) return { marker: READY_TEXT, newSession: false };
   return null;
+}
+
+/** The bare marker only, for callers that do not care about the override. */
+export function readyGoMarker(text) {
+  return parseReadyGoCommand(text)?.marker ?? null;
 }
 
 /**
@@ -53,24 +80,39 @@ export function readyGoMarker(text) {
  * command, so the collected content can never inherit the previous turn's
  * context. The acknowledgement says so explicitly.
  */
-export function continuousInputStartedMessage() {
+export function continuousInputStartedMessage(limits = DEFAULT_CONTINUOUS_INPUT_SETTINGS) {
   return t(`已进入连续消息收集模式，并已自动开启新会话（等效发送 /new），本次 go 提交会进入这个新会话。
 最多可收集 {messages} 条消息（图片 {images} 张、文件 {files} 个）。
 发送 go 后统一处理；也可以发送 /send 提前提交，发送 cancel 取消。`, {
-    messages: CONTINUOUS_INPUT_MESSAGE_LIMIT,
-    images: CONTINUOUS_INPUT_IMAGE_LIMIT,
-    files: CONTINUOUS_INPUT_FILE_LIMIT,
+    messages: limits.messageLimit,
+    images: limits.imageLimit,
+    files: limits.fileLimit,
   });
 }
 
 /** The reset failed, but collection still starts and the submit retries it. */
-export function continuousInputNewSessionFailedMessage() {
+export function continuousInputNewSessionFailedMessage(limits = DEFAULT_CONTINUOUS_INPUT_SETTINGS) {
   return t(`已进入连续消息收集模式，但自动开启新会话失败；提交时还会再尝试一次。
 最多可收集 {messages} 条消息（图片 {images} 张、文件 {files} 个）。
 发送 go 后统一处理；也可以发送 /send 提前提交，发送 cancel 取消。`, {
-    messages: CONTINUOUS_INPUT_MESSAGE_LIMIT,
-    images: CONTINUOUS_INPUT_IMAGE_LIMIT,
-    files: CONTINUOUS_INPUT_FILE_LIMIT,
+    messages: limits.messageLimit,
+    images: limits.imageLimit,
+    files: limits.fileLimit,
+  });
+}
+
+/**
+ * Same collector, but the batch lands in the Session already bound to the
+ * chat: no /new, so extra context can be dropped into an ongoing conversation.
+ * The switch is the operator setting newSessionOnReady.
+ */
+export function continuousInputStartedExistingSessionMessage(limits = DEFAULT_CONTINUOUS_INPUT_SETTINGS) {
+  return t(`已进入连续消息收集模式，本批内容会提交到当前会话（不新建会话）。
+最多可收集 {messages} 条消息（图片 {images} 张、文件 {files} 个）。
+发送 go 后统一处理；也可以发送 /send 提前提交，发送 cancel 取消。`, {
+    messages: limits.messageLimit,
+    images: limits.imageLimit,
+    files: limits.fileLimit,
   });
 }
 
@@ -92,14 +134,15 @@ export function continuousInputGroupUnsupportedMessage() {
 }
 
 function progressMessage(batch) {
+  const limits = batch.limits;
   return t(`当前正在收集连续消息，已收集 {count}/{limit} 条（图片 {images}/{imageLimit} 张，文件 {files}/{fileLimit} 个）。
 发送 go 统一处理，/send 提前提交，cancel 取消。`, {
     count: batch.items.length,
-    limit: CONTINUOUS_INPUT_MESSAGE_LIMIT,
+    limit: limits.messageLimit,
     images: batch.imageCount,
-    imageLimit: CONTINUOUS_INPUT_IMAGE_LIMIT,
+    imageLimit: limits.imageLimit,
     files: batch.fileCount,
-    fileLimit: CONTINUOUS_INPUT_FILE_LIMIT,
+    fileLimit: limits.fileLimit,
   });
 }
 
@@ -149,6 +192,44 @@ function countsOf(batch) {
 
 export class ContinuousInputManager {
   #batches = new Map();
+  #limits = normalizeContinuousInputLimits(DEFAULT_CONTINUOUS_INPUT_SETTINGS);
+  #newSessionOnReady = DEFAULT_CONTINUOUS_INPUT_SETTINGS.newSessionOnReady;
+
+  constructor({ limits, newSessionOnReady } = {}) {
+    if (limits !== undefined) this.setLimits(limits);
+    if (newSessionOnReady !== undefined) this.setNewSessionOnReady(newSessionOnReady);
+  }
+
+  /** Caps the next batch will start with. A running batch keeps its own copy. */
+  getLimits() {
+    return this.#limits;
+  }
+
+  /**
+   * Replace the caps. The bridge calls this when a new batch starts, so a
+   * settings change applies to the next ready/go round without a restart.
+   */
+  setLimits(value) {
+    const limits = normalizeContinuousInputLimits(value);
+    if (!limits) throw new TypeError('Invalid continuous input limits');
+    this.#limits = limits;
+    return limits;
+  }
+
+  /** Whether the next batch opens a fresh Session (the historical default). */
+  getNewSessionOnReady() {
+    return this.#newSessionOnReady;
+  }
+
+  /**
+   * Switch for the next batch: true keeps the implicit /new, false submits the
+   * collected content into the Session already bound to the chat.
+   */
+  setNewSessionOnReady(value) {
+    if (typeof value !== 'boolean') throw new TypeError('Invalid newSessionOnReady');
+    this.#newSessionOnReady = value;
+    return value;
+  }
 
   status(key) {
     const batch = this.#batches.get(key);
@@ -174,6 +255,7 @@ export class ContinuousInputManager {
     text = '',
     marker = null,
     plainText = false,
+    newSession = undefined,
     imageCount = 0,
     fileCount = 0,
     hasContent = false,
@@ -181,20 +263,32 @@ export class ContinuousInputManager {
   } = {}) {
     const batch = this.#batches.get(key);
     const commandText = typeof text === 'string' ? text.trim() : '';
+    // A batch keeps the caps it started with; a mid-batch settings change must
+    // not retroactively invalidate already collected content.
+    const limits = batch?.limits ?? this.#limits;
 
     if (!batch) {
       if (marker !== 'ready') return { handled: false };
       if (!plainText) {
         return result('unsupported-content', continuousInputUnsupportedMarkerMessage());
       }
+      // A one-batch override ("ready new" / "ready same") wins over the
+      // operator setting; it is snapshotted into the batch together with the
+      // caps so "go" can never disagree with the acknowledgement.
+      const openNewSession = typeof newSession === 'boolean'
+        ? newSession : this.#newSessionOnReady;
       this.#batches.set(key, {
         phase: 'collecting',
         items: [],
         token: null,
         imageCount: 0,
         fileCount: 0,
+        limits: this.#limits,
+        newSession: openNewSession,
       });
-      return result('started', continuousInputStartedMessage());
+      return result('started', openNewSession
+        ? continuousInputStartedMessage(this.#limits)
+        : continuousInputStartedExistingSessionMessage(this.#limits), { newSession: openNewSession });
     }
 
     if (batch.phase === 'submitting') {
@@ -235,21 +329,21 @@ export class ContinuousInputManager {
     if (!hasContent) {
       return result('unsupported-content', t('这条消息没有可收集的文字、图片或文件，已忽略。'), countsOf(batch));
     }
-    if (batch.items.length >= CONTINUOUS_INPUT_MESSAGE_LIMIT) {
+    if (batch.items.length >= limits.messageLimit) {
       return result('full', t(`连续消息已收集满 {limit} 条，这条消息未收录。
-请发送 go 提交，或发送 cancel 取消。`, { limit: CONTINUOUS_INPUT_MESSAGE_LIMIT }), countsOf(batch));
+请发送 go 提交，或发送 cancel 取消。`, { limit: limits.messageLimit }), countsOf(batch));
     }
-    if (batch.imageCount + imageCount > CONTINUOUS_INPUT_IMAGE_LIMIT) {
+    if (batch.imageCount + imageCount > limits.imageLimit) {
       return result('image-full', t(`这条消息未收录：连续消息最多可收集 {limit} 张图片，当前已收集 {count} 张。
 请发送 go 提交，或发送 cancel 取消后重新开始。`, {
-        limit: CONTINUOUS_INPUT_IMAGE_LIMIT,
+        limit: limits.imageLimit,
         count: batch.imageCount,
       }), countsOf(batch));
     }
-    if (batch.fileCount + fileCount > CONTINUOUS_INPUT_FILE_LIMIT) {
+    if (batch.fileCount + fileCount > limits.fileLimit) {
       return result('file-full', t(`这条消息未收录：连续消息最多可收集 {limit} 个文件，当前已收集 {count} 个。
 请发送 go 提交，或发送 cancel 取消后重新开始。`, {
-        limit: CONTINUOUS_INPUT_FILE_LIMIT,
+        limit: limits.fileLimit,
         count: batch.fileCount,
       }), countsOf(batch));
     }
@@ -288,6 +382,9 @@ export class ContinuousInputManager {
       prompt: continuousInputPrompt(items),
       title: submissionTitle(items),
       preparedMessage: { content: continuousInputPrompt(items), images, files },
+      // The bridge repeats the /new reset on submit only when the batch asked
+      // for a new Session.
+      newSession: batch.newSession,
       ...countsOf(batch),
     });
   }

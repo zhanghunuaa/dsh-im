@@ -20,6 +20,21 @@ const EN = Object.freeze({
   "保留天数必须为正整数。": "Retention days must be a positive integer.",
   "无法读取或保存群记录设置，请稍后重试。": "Unable to read or save group history settings. Try again.",
   "群记录设置返回了无法识别的响应。": "Unrecognized group history settings response.",
+  "连续消息收集": "Continuous message collection",
+  "查看连续消息收集说明": "View continuous input help",
+  "每批最多收集消息数": "Max messages per batch",
+  "每批最多收集图片数": "Max images per batch",
+  "每批最多收集文件数": "Max files per batch",
+  "保存连续消息设置": "Save continuous input settings",
+  "正在读取连续消息设置…": "Loading continuous input settings…",
+  "无法读取连续消息设置，请稍后重试。": "Unable to read continuous input settings. Try again.",
+  "无法保存连续消息设置，请稍后重试。": "Unable to save continuous input settings. Try again.",
+  "无法读取或保存连续消息设置，请稍后重试。": "Unable to read or save continuous input settings. Try again.",
+  "连续消息设置返回了无法识别的响应。": "Unrecognized continuous input settings response.",
+  "企业微信私聊的 ready/go 收集：先发 ready 开始收集，再逐条发送文字、图片、文件，最后发 go 合并成一次输入。上限按单批累计，超出的那条消息不会被收录；修改后对下一次 ready 生效。是否新建会话由下方开关控制。": "Continuous collection for WeCom direct chats: send ready to start collecting, then send text, images, or files one by one, and send go to submit them as one input. The caps count per batch; a message that would exceed one is not collected. Changes apply from the next ready. The switch below decides whether a new session is opened.",
+  "ready 时开启新会话（等效 /new）": "Open a new session on ready (equivalent to /new)",
+  "关闭后本批内容提交到当前会话，可在会话中间连续补充消息。": "When off, the batch is submitted into the current session, so you can add context mid-conversation.",
+  "范围：消息 1-1000，图片 1-100，文件 1-100。": "Range: messages 1-1000, images 1-100, files 1-100.",
   "扫码会更新现有飞书应用，只增量开通“获取群组中所有消息”权限，不会创建新应用。单独授权采集时保留原来的回复方式；选择响应所有消息时才切换。": "Scanning updates the existing Feishu app with permission to receive all group messages. Separate recording authorization preserves the reply mode; selecting all-message replies changes it.",
   "私聊始终响应；群聊仅处理明确 @当前机器人的消息。也可单独授权采集群消息，保持仅 @ 时回复。": "Direct messages always receive replies; groups require a mention. You can authorize group recording separately below.",
   "需授权 im:message.group_msg；授权采集不改变群回复模式。": "Requires im:message.group_msg. Recording authorization does not change the reply mode.",
@@ -1276,6 +1291,16 @@ function translateDynamic(text) {
   if (match) return `The image download failed (HTTP ${match[1]}). Send it again.`;
   match = /^一次最多只能处理 (\d+) 张图片。$/.exec(text);
   if (match) return `A message can contain at most ${match[1]} images.`;
+  match = /^连续消息收集上限无效：消息数 1-(\d+)、图片数 1-(\d+)、文件数 1-(\d+)，需为正整数。$/.exec(text);
+  if (match) {
+    return `Invalid continuous input limits: messages 1-${match[1]}, images 1-${match[2]}, files 1-${match[3]} (positive integers).`;
+  }
+  match = /^连续消息收集设置无效：消息数 1-(\d+)、图片数 1-(\d+)、文件数 1-(\d+) 需为正整数，新会话开关需为布尔值。$/.exec(text);
+  if (match) {
+    return `Invalid continuous input settings: messages 1-${match[1]}, images 1-${match[2]}, files 1-${match[3]} must be positive integers and the session switch must be a boolean.`;
+  }
+  match = /^范围：消息 1-(\d+)，图片 1-(\d+)，文件 1-(\d+)。$/.exec(text);
+  if (match) return `Range: messages 1-${match[1]}, images 1-${match[2]}, files 1-${match[3]}.`;
   match = /^状态刷新失败：(.+)$/.exec(text);
   if (match) return `Status refresh failed: ${match[1]}`;
   match = /^状态自动刷新失败：(.+)$/.exec(text);

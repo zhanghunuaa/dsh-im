@@ -39,7 +39,7 @@ export class ImapSmtpTransport {
       host: this.#config.imapHost,
       port: this.#config.imapPort,
       ...imapSecurity(this.#config.imapPort, this.#config.imapSecure),
-      auth: { user: this.#config.address, pass: this.#config.password },
+      auth: { user: this.#config.loginUser ?? this.#config.address, pass: this.#config.password },
       logger: false,
       ...(this.#config.rejectUnauthorized === false ? { tls: { rejectUnauthorized: false } } : {}),
     });
@@ -157,7 +157,7 @@ export class ImapSmtpTransport {
       host: this.#config.smtpHost,
       port: this.#config.smtpPort,
       ...smtpSecurity(this.#config.smtpPort, this.#config.smtpSecure),
-      auth: { user: this.#config.address, pass: this.#config.password },
+      auth: { user: this.#config.loginUser ?? this.#config.address, pass: this.#config.password },
       ...(this.#config.rejectUnauthorized === false ? { tls: { rejectUnauthorized: false } } : {}),
     });
     return this.#transport;

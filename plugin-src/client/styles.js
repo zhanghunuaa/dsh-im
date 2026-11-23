@@ -706,6 +706,23 @@ const CSS = String.raw`
 .dim-globalTtlInput[aria-invalid="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d54941) 62%, var(--dsw-alias-border-l2, #dfe1e5)); }
 .dim-globalTtlInput:disabled { cursor: not-allowed; opacity: .55; }
 .dim-globalSaveButton { min-width: 58px; min-height: 34px; }
+.dim-continuousSettings { container-type: inline-size; }
+.dim-continuousSettings .dim-globalHead { position: relative; }
+.dim-continuousSettings .dim-globalTtlHelp { position: static; }
+.dim-continuousSettingsFields { min-width: 0; display: grid; gap: 12px; margin-top: 12px; }
+.dim-continuousSettingsField { min-width: 0; display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 160px); align-items: center; gap: 6px 16px; }
+.dim-continuousSettingsField label { min-width: 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.dim-continuousSettingsField .dim-globalTtlInput { width: 100%; min-width: 0; }
+.dim-continuousSettingsActions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.dim-globalInline.dim-continuousSettingsHint { margin: 10px 0 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; line-height: 17px; }
+.dim-continuousSettingsToggle { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; min-height: 24px; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 20px; cursor: pointer; }
+.dim-continuousSettingsToggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--dim-blue); }
+.dim-continuousSettingsToggle input:focus-visible { outline: 2px solid var(--dim-blue); outline-offset: 2px; }
+.dim-globalInline.dim-continuousSettingsHelp { margin: 6px 0 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; line-height: 17px; }
+.dim-globalInline.dim-continuousSettingsFeedback { margin: 10px 0 0; }
+@container (max-width: 380px) {
+  .dim-continuousSettingsField { grid-template-columns: minmax(0, 1fr); }
+}
 .dim-globalSweepAction { position: relative; display: inline-flex; flex: none; margin-left: auto; }
 .dim-globalSweepButton { flex: none; }
 .dim-globalSweepConfirm { position: absolute; top: calc(100% + 8px); right: 0; z-index: 35; width: 218px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 9px; background: var(--dsw-alias-bg-layer-3, #fff); box-shadow: 0 12px 30px rgb(31 35 41 / 18%); }

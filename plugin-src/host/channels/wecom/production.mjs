@@ -1,4 +1,5 @@
 import { getImageInputSettingsStore } from '../../../../src/channels/shared/image-input-settings-store.mjs';
+import { getContinuousInputSettingsStore } from '../../../../src/channels/shared/continuous-input-settings-store.mjs';
 import { unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -98,6 +99,13 @@ export async function createProductionController(ctx, config = {}, internals = {
     fileIngressExecutor: internals.fileIngressExecutor,
     inboundTtlService,
   });
+  const continuousInputSettings = getContinuousInputSettingsStore(config);
+  // Seed the synchronous snapshot the ready/go bridge reads from its non-async
+  // inbound path. A malformed document must not block the channel: log it and
+  // fall back to the defaults already held by the store.
+  await continuousInputSettings.get().catch((error) => {
+    logger.warn?.('[dsh-im:wecom] unable to load continuous input limits; using defaults', error);
+  });
   const harness = new Harness({
     ...connection,
     workspace: defaultWorkspace,
@@ -109,6 +117,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     ...(sessionMaintenanceExecutor ? { sessionMaintenanceExecutor } : {}),
     ...(fileIngressExecutor ? { fileIngressExecutor } : {}),
     imageInputPolicy: () => getImageInputSettingsStore(config).get(),
+    continuousInputPolicy: () => continuousInputSettings.current,
   });
   const modelCatalog = (options) => listModelCatalog(harness, options);
   const coreController = new Controller({

@@ -18,6 +18,7 @@ import {
   isModelImageRejection,
 } from './image-prompt.mjs';
 import { imageInputLimits } from './image-input-policy.mjs';
+import { continuousInputSettings } from './continuous-input-policy.mjs';
 import { inboundImagesAsFiles, imageContentFromStaged, isImageAdmissionRejection, IMAGE_HOST_LIMIT_FALLBACK_PROMPT } from './image-input.mjs';
 import { imSourceGuidance } from './im-source-guidance.mjs';
 import { outboundArtifactRegistry } from './semantic/artifact.mjs';
@@ -967,6 +968,7 @@ export class HarnessClient {
   #sessionMaintenanceExecutor;
   #fileIngressExecutor;
   #imageInputPolicy;
+  #continuousInputPolicy;
   #managedProcess = null;
   #interactionRegistry;
   #interactionOwnerships;
@@ -994,6 +996,7 @@ export class HarnessClient {
     sessionMaintenanceExecutor,
     fileIngressExecutor,
     imageInputPolicy = () => undefined,
+    continuousInputPolicy = () => undefined,
   }) {
     if (typeof createWebSocket !== 'function') {
       throw new TypeError('createWebSocket must be a function');
@@ -1047,6 +1050,7 @@ export class HarnessClient {
     this.#sessionMaintenanceExecutor = sessionMaintenanceExecutor;
     this.#fileIngressExecutor = fileIngressExecutor;
     this.#imageInputPolicy = imageInputPolicy;
+    this.#continuousInputPolicy = continuousInputPolicy;
     this.#interactionRegistry = interactionRegistry(this.#baseUrl?.origin ?? interactionScope);
     this.#interactionOwnerships = this.#interactionRegistry.ownerships;
     this.#interactionClaims = this.#interactionRegistry.claims;
@@ -1795,6 +1799,16 @@ export class HarnessClient {
 
   async getImageInputLimits() {
     return imageInputLimits(await this.#imageInputPolicy());
+  }
+
+  /**
+   * Ready/go collector settings (the caps and whether "ready" opens a new
+   * Session). The policy is a synchronous snapshot of the plugin settings (the
+   * RPC that saves them refreshes the same store), so the bridge can read it
+   * from the non-async inbound path.
+   */
+  getContinuousInputSettings() {
+    return continuousInputSettings(this.#continuousInputPolicy());
   }
 
   async ask(sessionId, prompt, options = {}) {

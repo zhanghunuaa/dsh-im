@@ -24,7 +24,7 @@ import {
   ContinuousInputManager,
   continuousInputBusyMessage,
   continuousInputNewSessionFailedMessage,
-  readyGoMarker,
+  parseReadyGoCommand,
 } from '../shared/continuous-input.mjs';
 import { runCompactCommand } from '../shared/compact-command.mjs';
 import { isSharedLocalCommand } from '../shared/command-permission.mjs';
@@ -116,7 +116,8 @@ function helpText() {
     t('/batch  开始批量输入（仅私聊，最多 10 条文字）'),
     t('/send  提交当前 /batch 批次'),
     t('/cancel  取消当前 /batch 批次'),
-    t('ready  开始连续消息收集并自动开启新会话（仅私聊，文字/图片/文件均可，发送 go 后统一处理）'),
+    t('ready  开始连续消息收集（是否自动开启新会话见通用设置；仅私聊，文字/图片/文件均可，发送 go 后统一处理）'),
+    t('ready new  本批强制开新会话；ready same  本批沿用当前会话（这两种写法优先于通用设置）'),
     t('go  提交已收集的连续消息并开始处理'),
     t('cancel  取消连续消息收集（不带斜杠，与 /batch 的 /cancel 相互独立）'),
     t('合并转发的聊天记录：企微接口不提供记录内容，请用 ready 逐条发送或导出为文件'),
@@ -1262,7 +1263,11 @@ export class WecomHarnessBridge {
     // images, files and the text of a quoted message -- and exactly one turn
     // is started when "go" arrives.
     if (body.chattype === 'single') {
-      const marker = readyGoMarker(commandText);
+      // "ready" optionally carries a one-batch session override: "ready new"
+      // forces a fresh Session, "ready same" keeps the bound one. Without a
+      // suffix the operator setting decides.
+      const command = parseReadyGoCommand(commandText);
+      const marker = command?.marker ?? null;
       const startRequest = marker === 'ready' && continuousStatus.phase === 'idle';
       if (continuousStatus.phase !== 'idle' || startRequest) {
         if (startRequest
@@ -1274,6 +1279,20 @@ export class WecomHarnessBridge {
             chatId,
             { message: continuousInputBusyMessage() },
           );
+        }
+        if (startRequest) {
+          // Caps come from the shared settings snapshot, so a saved change
+          // applies to this ready/go round without a DSH restart. A failed read
+          // keeps the previous caps instead of blocking the batch.
+          try {
+            const settings = this.#harness.getContinuousInputSettings?.();
+            if (settings) {
+              this.#continuousInputs.setLimits(settings);
+              this.#continuousInputs.setNewSessionOnReady(settings.newSessionOnReady);
+            }
+          } catch (error) {
+            this.#logger.warn?.('[dsh-im:wecom] unable to read continuous input limits; keeping the previous caps', error);
+          }
         }
         // The bare word "cancel" must always be able to leave the mode. While a
         // submission is genuinely running the collector answers "处理中" and
@@ -1308,6 +1327,7 @@ export class WecomHarnessBridge {
         const result = this.#continuousInputs.handle(key, {
           text: itemText,
           marker,
+          newSession: command?.newSession,
           plainText: isNativeWecomText(frame) && !hasReplyReference(commandMessage),
           imageCount,
           fileCount,
@@ -1328,7 +1348,7 @@ export class WecomHarnessBridge {
             });
           }
           if (startRequest && result.kind === 'started') {
-            return this.#startContinuousBatchWithNewSession(frame, messageId, chatId, key, result);
+            return this.#startContinuousBatch(frame, messageId, chatId, key, result);
           }
           return this.#finishBatchResult(frame, messageId, chatId, result);
         }
@@ -1456,13 +1476,19 @@ export class WecomHarnessBridge {
   }
 
   /**
-   * Starting a batch also starts a fresh DSH Session: the first "ready" runs
-   * the /new command, so a batch never continues the context of the previous
-   * one. "/new" in this bridge is exactly a cleared Session binding, so this is
-   * the same operation the /new command performs; the acknowledgement tells the
-   * user whether the reset worked.
+   * By default starting a batch also starts a fresh DSH Session: the first
+   * "ready" runs the /new command, so a batch never continues the context of
+   * the previous one. "/new" in this bridge is exactly a cleared Session
+   * binding, so this is the same operation the /new command performs; the
+   * acknowledgement tells the user whether the reset worked.
+   *
+   * newSessionOnReady=false keeps the binding instead, so an operator can drop
+   * extra context into the ongoing conversation.
    */
-  async #startContinuousBatchWithNewSession(frame, messageId, chatId, key, result) {
+  async #startContinuousBatch(frame, messageId, chatId, key, result) {
+    if (result.newSession === false) {
+      return this.#finishBatchResult(frame, messageId, chatId, result);
+    }
     let message = result.message;
     try {
       await this.#state.clearSession(key);
@@ -1495,10 +1521,11 @@ export class WecomHarnessBridge {
     if (preflight.notice) {
       await this.#sendImmediate(frame, chatId, preflight.notice).catch(() => undefined);
     }
-    // "ready" already cleared the binding; repeat it here so a "go" that raced
-    // the ready acknowledgement can never submit into the previous Session.
-    // Clearing an already-empty binding is a no-op.
-    await this.#state.clearSession(key);
+    // A new-Session batch re-clears the binding here so a "go" that raced the
+    // ready acknowledgement can never submit into the previous Session;
+    // clearing an already-empty binding is a no-op. In-place batches keep the
+    // binding they collected against.
+    if (submission.newSession !== false) await this.#state.clearSession(key);
     return this.#enqueueMessage({
       ...frame,
       body: {
