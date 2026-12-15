@@ -1,4 +1,5 @@
 import { deferredStateAccess, normalizeDeferredState } from '../shared/deferred-state.mjs';
+import { createSessionRingSupport, normalizePendingTitles, normalizeSessionRings } from '../shared/session-ring-support.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -17,6 +18,8 @@ export const DINGTALK_RECENT_OUTBOUND_LIMIT = 200;
 export const DINGTALK_RECENT_OUTBOUND_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 export const DINGTALK_RECENT_OUTBOUND_TEXT_LIMIT = 8_000;
 export const DINGTALK_RECENT_OUTBOUND_MATCH_TOLERANCE_MS = 15_000;
+const AUTHOR_LIMIT = 500;
+const OUTBOUND_PRESENTATIONS = new Set(['dingtalk-card', 'dingtalk-text', 'robot-text']);
 
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -51,11 +54,15 @@ function normalizeRecentOutboundMessage(value) {
   const sentAt = timestampMs(value.sentAt);
   const completedAt = timestampMs(value.completedAt) ?? sentAt;
   if (!conversationKey || !text || sentAt === null || completedAt === null) return null;
+  const presentation = OUTBOUND_PRESENTATIONS.has(value.presentation) ? value.presentation : null;
+  const cardInstanceId = presentation === 'dingtalk-card' && nonEmptyString(value.cardInstanceId);
   return {
     conversationKey,
     text,
     sentAt,
     completedAt: Math.max(sentAt, completedAt),
+    ...(presentation ? { presentation } : {}),
+    ...(cardInstanceId ? { cardInstanceId } : {}),
     providerMessageIds: providerMessageIds(value.providerMessageIds),
   };
 }
@@ -85,6 +92,27 @@ function normalizePendingSender(value, fallbackRequestId) {
   };
 }
 
+function normalizeAuthor(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const senderId = typeof value.senderId === 'string' ? value.senderId : '';
+  if (!senderId) return null;
+  const author = { senderId, isBot: value.isBot === true };
+  if (typeof value.senderName === 'string' && value.senderName) author.senderName = value.senderName;
+  if (typeof value.senderUsername === 'string' && value.senderUsername) author.senderUsername = value.senderUsername;
+  if (typeof value.at === 'string' && value.at) author.at = value.at;
+  return author;
+}
+
+function normalizeAuthors(value) {
+  const authors = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return authors;
+  for (const key of Object.keys(value).slice(-AUTHOR_LIMIT)) {
+    const author = normalizeAuthor(value[key]);
+    if (author) authors[key] = author;
+  }
+  return authors;
+}
+
 function normalizeState(value) {
   if (!value || typeof value !== 'object') return structuredClone(EMPTY_STATE);
   const sessions = {};
@@ -112,15 +140,23 @@ function normalizeState(value) {
     }
   }
 
+  // A file written before the navigation ring existed loads unchanged: the keys
+  // are only added when they hold something.
+  const rings = normalizeSessionRings(value.rings);
+  const pendingTitles = normalizePendingTitles(value.pendingTitles);
+  const authors = normalizeAuthors(value.authors);
   return {
     version: 1,
     sessions,
+    ...(Object.keys(authors).length ? { authors } : {}),
     ...(value.deferred ? { deferred: normalizeDeferredState(value.deferred) } : {}),
     seenMessageIds: Array.isArray(value.seenMessageIds)
       ? [...new Set(value.seenMessageIds.map(nonEmptyString).filter(Boolean))].slice(-1_000)
       : [],
     pendingSenders,
     recentOutboundMessages: recentOutboundMessages(value.recentOutboundMessages),
+    ...(Object.keys(rings).length ? { rings } : {}),
+    ...(Object.keys(pendingTitles).length ? { pendingTitles } : {}),
   };
 }
 
@@ -140,6 +176,12 @@ export class DingtalkStateStore {
     this.#path = path;
     this.#idFactory = idFactory;
     this.#now = now;
+    // The navigation ring is a view over this store's state, shared with the
+    // channels that inherit `ConversationStateStore`.
+    Object.assign(this, createSessionRingSupport({
+      state: () => this.#state,
+      persist: () => this.#persist(),
+    }));
   }
 
   async load() {
@@ -160,6 +202,25 @@ export class DingtalkStateStore {
 
   sessionFor(key) {
     return this.#state.sessions[key] ?? null;
+  }
+
+  authorFor(key) {
+    const author = this.#state.authors?.[key];
+    return author ? structuredClone(author) : null;
+  }
+
+  async rememberAuthor(key, value) {
+    const author = normalizeAuthor({ at: this.#now(), ...value });
+    if (typeof key !== 'string' || !key || !author) return null;
+    const authors = this.#state.authors ??= {};
+    delete authors[key];
+    authors[key] = author;
+    const keys = Object.keys(authors);
+    if (keys.length > AUTHOR_LIMIT) {
+      for (const stale of keys.slice(0, keys.length - AUTHOR_LIMIT)) delete authors[stale];
+    }
+    await this.#persist();
+    return structuredClone(author);
   }
 
   async setSession(key, sessionId) {
@@ -201,6 +262,8 @@ export class DingtalkStateStore {
   async rememberOutboundMessage({
     conversationKey,
     text,
+    presentation,
+    cardInstanceId,
     sentAt = Date.now(),
     completedAt = Date.now(),
     providerMessageIds: messageIds = [],
@@ -208,6 +271,8 @@ export class DingtalkStateStore {
     const entry = normalizeRecentOutboundMessage({
       conversationKey,
       text,
+      presentation,
+      cardInstanceId,
       sentAt,
       completedAt,
       providerMessageIds: messageIds,
@@ -233,7 +298,9 @@ export class DingtalkStateStore {
       .filter((entry) => entry.conversationKey === key);
     const quotedIds = providerMessageIds([processQueryKey, messageId]);
     for (const quotedId of quotedIds) {
-      const exact = active.filter((entry) => entry.providerMessageIds.includes(quotedId));
+      // Older snapshots kept the local card tracking id in providerMessageIds.
+      const exact = active.filter((entry) => entry.cardInstanceId === quotedId
+        || entry.providerMessageIds.includes(quotedId));
       if (exact.length === 1) return exact[0].text;
       if (exact.length > 1) return null;
     }

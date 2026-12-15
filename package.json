@@ -1,6 +1,6 @@
 {
   "name": "@xmanrui/dsh-im",
-  "version": "5.2.0",
+  "version": "5.14.1",
   "icon": "./assets/logo-plugin-message-link-gradient.webp",
   "description": "把微信、飞书、企微、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix接入DSH。 Connect Telegram, WhatsApp, Slack, Discord, Matrix, WeChat, Feishu, WeCom, DingTalk, and QQ to DSH.",
   "keywords": [
@@ -56,6 +56,7 @@
     "lib",
     "locale/*.json",
     "plugin-src",
+    "scripts/telegram-menu-scopes.mjs",
     "scripts/verify-interface-language.mjs",
     "scripts/verify-injected-context.mjs",
     "scripts/verify-lan-management.mjs",
@@ -67,6 +68,9 @@
     "PROACTIVE_DELIVERY.md",
     "PROACTIVE_DELIVERY.en.md",
     "docs/client-integration.md",
+    "docs/group-history.md",
+    "docs/group-history.en.md",
+    "docs/preset-workspaces.md",
     "LICENSE",
     "README.md",
     "README.en.md",
@@ -79,18 +83,20 @@
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-ui-workspace"
       ],
       "platform": "web"
     },
     "compatibility": {
-      "dsh": "0.2.1-rc.2",
+      "dsh": "0.2.2-rc.5",
       "dshReleases": {
         "0.2.0-rc.2": "compatible",
-        "0.2.1-rc.2": "compatible"
+        "0.2.1-rc.2": "compatible",
+        "0.2.2-rc.5": "compatible",
+        "0.2.3-alpha.3": "compatible"
       },
       "profiles": [
         "web"
@@ -100,8 +106,11 @@
   "scripts": {
     "build": "node plugin-src/client/build.mjs && node plugin-src/host/build.mjs",
     "prepare": "node plugin-src/client/build.mjs && node plugin-src/host/build.mjs",
+    "build:lite": "node plugin-src/client/build.mjs --channels=feishu && node plugin-src/host/build.mjs --channels=feishu",
     "test": "node --test test/*.test.mjs test/channels/*/*.test.mjs",
-    "check": "npm run build && npm test && node scripts/verify-package.mjs"
+    "check": "npm run build && npm test && node scripts/verify-package.mjs",
+    "build:full": "node plugin-src/client/build.mjs --channels=all && node plugin-src/host/build.mjs --channels=all",
+    "prepublishOnly": "npm run build:full && node scripts/verify-package.mjs"
   },
   "engines": {
     "node": ">=22.19"
@@ -109,14 +118,14 @@
   "dependencies": {
     "@matrix-org/olm": "3.2.15",
     "@tencent-connect/qqbot-connector": "1.2.0",
-    "@tencent-connect/qqbot-nodejs": "1.0.4",
+    "@tencent-connect/qqbot-nodejs": "1.1.0",
     "@wecom/aibot-node-sdk": "1.0.7",
     "dingtalk-stream": "2.1.4",
     "imapflow": "^2.0.5",
-    "mailparser": "^3.9.28",
-    "nodemailer": "^10.0.10",
+    "mailparser": "^3.9.43",
+    "nodemailer": "^10.1.4",
     "qrcode": "1.5.4",
-    "undici": "7.29.1"
+    "undici": "7.30.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",
@@ -127,7 +136,8 @@
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-test-renderer": "18.3.1",
-    "semver": "7.8.5"
+    "semver": "7.8.5",
+    "ws": "8.23.1"
   },
   "directories": {
     "doc": "docs",
@@ -136,6 +146,8 @@
   },
   "optionalDependencies": {
     "@tencent-qqmail/agently-cli": "^1.0.18",
-    "sharp": "0.35.5"
+    "mpg123-decoder": "1.0.3",
+    "sharp": "0.35.5",
+    "silk-wasm": "3.7.1"
   }
 }

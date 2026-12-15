@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { h } from './i18n.js';
+import { h, localizeTemplate, localizeText } from './i18n.js';
 import {
   CONTINUOUS_INPUT_LIMIT_MAX,
   DEFAULT_CONTINUOUS_INPUT_SETTINGS,
@@ -17,22 +17,22 @@ const FIELDS = [
   ['fileLimit', '每批最多收集文件数'],
 ];
 
+const INVALID_LIMITS_KEY = '连续消息收集上限无效：消息数 1-{messageLimit}、图片数 1-{imageLimit}、文件数 1-{fileLimit}，需为正整数。';
+const RANGE_HINT_KEY = '范围：消息 1-{messageLimit}，图片 1-{imageLimit}，文件 1-{fileLimit}。';
+
 function result(value) {
-  if (value?.ok === false) throw new Error(value.error?.message || '无法读取或保存连续消息设置，请稍后重试。');
+  if (value?.ok === false) {
+    throw new Error(localizeText(value.error?.message || '无法读取或保存连续消息设置，请稍后重试。'));
+  }
   return value?.ok === true ? value.value : value;
 }
 
 function invalidMessage() {
-  return '连续消息收集上限无效：消息数 1-'
-    + CONTINUOUS_INPUT_LIMIT_MAX.messageLimit + '、图片数 1-'
-    + CONTINUOUS_INPUT_LIMIT_MAX.imageLimit + '、文件数 1-'
-    + CONTINUOUS_INPUT_LIMIT_MAX.fileLimit + '，需为正整数。';
+  return localizeTemplate(INVALID_LIMITS_KEY, CONTINUOUS_INPUT_LIMIT_MAX);
 }
 
 function rangeHint() {
-  return '范围：消息 1-' + CONTINUOUS_INPUT_LIMIT_MAX.messageLimit
-    + '，图片 1-' + CONTINUOUS_INPUT_LIMIT_MAX.imageLimit
-    + '，文件 1-' + CONTINUOUS_INPUT_LIMIT_MAX.fileLimit + '。';
+  return localizeTemplate(RANGE_HINT_KEY, CONTINUOUS_INPUT_LIMIT_MAX);
 }
 
 export function ContinuousInputSettings({ rpcCall }) {

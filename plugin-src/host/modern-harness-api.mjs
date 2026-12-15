@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 
 import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError } from '../../src/channels/shared/harness-client.mjs';
 import { extractConnectionEvidence } from '../../src/channels/shared/connection-error.mjs';
+import { latestTurnEvents } from '../../src/channels/shared/session-log.mjs';
 import { harnessPeer } from './harness-peer.mjs';
 import { sameWorkspacePath } from '../../src/channels/shared/default-workspace.mjs';
+import { rootScope } from './root-scope.mjs';
 
 const modernApis = new WeakMap();
 
@@ -62,13 +64,18 @@ function adoptionError(code, message) {
   return error;
 }
 
-function sessionEvents(session) {
-  if (typeof session?.snapshotEvents === 'function') {
-    const events = session.snapshotEvents();
-    if (Array.isArray(events)) return events;
+const INTERACTION_EVENTS = new Set([
+  'turn/start', 'turn/end', 'user/message', 'approval/asked', 'approval/decided',
+  'tool/call', 'tool/ptc-dispatch-start', 'tool/code-dispatch-start',
+]);
+
+function interactionEvents(session) {
+  if (typeof session?.snapshotEvents !== 'function' && !Array.isArray(session?.events)) return null;
+  const events = [];
+  for (const event of latestTurnEvents(session)) {
+    if (INTERACTION_EVENTS.has(event.type)) events.push(event);
   }
-  const events = session?.events;
-  return Array.isArray(events) ? events : null;
+  return events.reverse();
 }
 
 function matchesQuestions(value, pending) {
@@ -225,6 +232,9 @@ class ModernHarnessApi {
       describe: (request) => rpcResult(request, () => ({ ready: true, transport: 'typert' })),
     });
     this.workspace = Object.freeze({
+      rename: (request, signal) => rpcResult(request, () => this.#invoke(
+        'workspace', 'rename', { request: request.payload }, signal,
+      )),
       list: (request, signal) => rpcResult(request, () => this.#workspaceList(signal)),
       create: (request, signal) => rpcResult(request, () => this.#invoke(
         'workspace', 'create', { request: request.payload }, signal,
@@ -247,6 +257,9 @@ class ModernHarnessApi {
       )),
       rename: (request, signal) => rpcResult(request, () => this.#invoke(
         'session', 'rename', { request: request.payload }, signal,
+      )),
+      fork: (request, signal) => rpcResult(request, () => this.#invoke(
+        'session', 'fork', { request: request.payload }, signal,
       )),
       cancel: (request, signal) => rpcResult(request, () => this.#invoke(
         'session', 'cancel', { request: { sessionId: request.payload.sessionId } }, signal,
@@ -459,6 +472,11 @@ class ModernHarnessApi {
   }
 
   #modelCatalog(signal) {
+    // DSH 0.3 moved the catalog to a separate controller. Check before dispatch so
+    // an access denial or provider failure never triggers a second request.
+    if (typeof this.#scope.get?.('modelController')?.catalog === 'function') {
+      return this.#invoke('models', 'catalog', {}, signal);
+    }
     return this.#invoke('session', 'modelCatalog', {}, signal);
   }
 
@@ -510,7 +528,9 @@ class ModernHarnessApi {
     let subscription;
     subscription = new MuxSubscription(signal, () => this.#mux.delete(subscription));
     this.#mux.add(subscription);
-    for (const pending of this.#pendingQuestions.values()) subscription.push(this.#questionFrame(pending));
+    for (const pending of this.#pendingQuestions.values()) {
+      if (pending.broadcast) subscription.push(this.#questionFrame(pending));
+    }
     for (const pending of this.#pendingApprovals.values()) {
       if (pending.broadcast !== false && pending.imAvailable !== false) subscription.push(this.#approvalFrame(pending));
     }
@@ -525,7 +545,7 @@ class ModernHarnessApi {
   #claimableAgent(agent) {
     const session = agent?.session;
     const sessionId = session?.id ?? agent?.id;
-    const events = sessionEvents(session);
+    const events = interactionEvents(session);
     if (typeof sessionId !== 'string' || !events) return null;
     return hasActiveHarnessInteractionOwner(
       this.#scope,
@@ -547,7 +567,9 @@ class ModernHarnessApi {
 
   #requestQuestion(request, next) {
     const owner = this.#claimableAgent(request?.agent);
-    if (!owner) return next();
+    const sessionId = owner?.sessionId ?? request?.agent?.session?.id ?? request?.agent?.id;
+    if (typeof sessionId !== 'string'
+      || (!owner && typeof this.#deliveryService?.presentSessionSyncQuestion !== 'function')) return next();
     const turnSignal = request.signal;
     if (turnSignal?.aborted) {
       return Promise.reject(questionError(
@@ -581,11 +603,21 @@ class ModernHarnessApi {
     // request exclusively used to keep the question out of Web entirely, leaving
     // whoever happened to be looking at that Session with a card they could not
     // answer. Racing keeps both surfaces usable: the first answer wins.
-    const im = this.#askThroughIm(request, owner);
+    const im = this.#askThroughIm(request, { sessionId }, { broadcast: Boolean(owner) });
+    let imAvailable = true;
+    let nativeError;
+    const withdraw = () => {
+      imAvailable = false;
+      im.withdraw();
+      // No binding/provider must preserve the native error, not leave the tool waiting forever.
+      if (nativeError) im.dismiss(nativeError);
+    };
     let answeredByIm = false;
     const native = Promise.resolve()
       .then(() => next())
       .catch((error) => {
+        nativeError = error;
+        if (!imAvailable) throw error;
         // A pure-IM session has no client connected, so the host rejects with
         // NO_PROVIDER — an expected state rather than a failure — and ASK_ABORTED
         // is this adapter's own retire signal below. Any other error is real, so
@@ -599,7 +631,7 @@ class ModernHarnessApi {
         }
         return new Promise(() => {});
       });
-    return Promise.race([
+    const result = Promise.race([
       native,
       im.promise.then((value) => {
         answeredByIm = true;
@@ -627,26 +659,45 @@ class ModernHarnessApi {
         // rejecting alongside us stays an expected retirement rather than a logged
         // failure.
         question.abort(questionError('the question was answered on IM', 'ASK_ABORTED'));
+      } else if (!owner) {
+        // Also stop a bound-chat lookup/delivery still in flight when the Host wins.
+        question.abort(questionError('the question ended', 'ASK_ABORTED'));
       }
     });
+    if (!owner) {
+      Promise.resolve().then(() => {
+        if (question.signal.aborted) return false;
+        return this.#deliveryService.presentSessionSyncQuestion(sessionId, {
+          ...im.interaction, withdraw,
+        }, { signal: question.signal, completion: result });
+      }).then((available) => {
+        if (!available) withdraw();
+      }, (error) => {
+        if (!question.signal.aborted) console.warn('[dsh-im] synced question delivery unavailable:', error?.code ?? error?.name);
+        withdraw();
+      });
+    }
+    return result;
   }
 
   /**
    * Present one question to IM clients. Returns the answer promise plus a
    * `dismiss` used to retire the pending when the host answers first.
    */
-  #askThroughIm(request, owner) {
+  #askThroughIm(request, owner, { broadcast = true } = {}) {
     let pending = null;
     const promise = new Promise((resolve, reject) => {
       pending = {
         rpcId: randomUUID(),
         sessionId: owner.sessionId,
         questions: request.questions,
+        broadcast,
+        imAvailable: true,
         signal: request.signal,
         settle: (outcome, value) => {
           if (!this.#pendingQuestions.delete(pending.rpcId)) return;
           request.signal?.removeEventListener('abort', onAbort);
-          this.#broadcast({
+          if (broadcast) this.#broadcast({
             type: 'question/resolved',
             sessionId: pending.sessionId,
             questionRpcId: pending.rpcId,
@@ -661,11 +712,23 @@ class ModernHarnessApi {
       ));
       this.#pendingQuestions.set(pending.rpcId, pending);
       request.signal?.addEventListener('abort', onAbort, { once: true });
-      this.#broadcast(this.#questionFrame(pending).payload, pending.rpcId);
+      if (broadcast) this.#broadcast(this.#questionFrame(pending).payload, pending.rpcId);
     });
     return {
       promise,
       dismiss: (reason) => pending?.settle('cancelled', reason),
+      withdraw: () => { pending.imAvailable = false; },
+      interaction: {
+        kind: 'question', interactionId: pending.rpcId, rpcId: pending.rpcId,
+        sessionId: pending.sessionId, payload: this.#questionFrame(pending).payload,
+        respond: async (response) => {
+          const receipt = this.#respond({ rpcId: pending.rpcId, result: response });
+          if (!receipt.accepted) throw new HarnessInteractionError(
+            `interaction-${receipt.reason}`, 'This question is no longer answerable',
+          );
+          return receipt;
+        },
+      },
     };
   }
 
@@ -687,10 +750,12 @@ class ModernHarnessApi {
   #requestApproval(request, next) {
     const session = request?.agent?.session;
     const sessionId = session?.id ?? request?.agent?.id;
-    const events = sessionEvents(session);
+    const events = interactionEvents(session);
     if (typeof sessionId !== 'string' || !events) return next();
     const owner = activeHarnessInteractionOwner(this.#scope, sessionId, events);
-    if (owner && !owner.competitiveApprovals) return this.#requestExclusiveApproval(request, next);
+    if (owner && !owner.competitiveApprovals) {
+      return this.#requestExclusiveApproval(request, next, { sessionId, events });
+    }
     if (!owner && typeof this.#deliveryService?.presentSessionSyncApproval !== 'function') return next();
     const turnSignal = request.signal;
     if (turnSignal?.aborted) return Promise.resolve('cancelled');
@@ -801,9 +866,7 @@ class ModernHarnessApi {
     return result;
   }
 
-  #requestExclusiveApproval(request, next) {
-    const owner = this.#claimableAgent(request?.agent);
-    if (!owner) return next();
+  #requestExclusiveApproval(request, next, owner) {
     if (request.signal?.aborted) return Promise.resolve('cancelled');
     const claimed = new Set([...this.#pendingApprovals.values()].map((entry) => entry.approvalId));
     const decided = new Set();
@@ -869,7 +932,7 @@ class ModernHarnessApi {
       return { accepted: true };
     }
     const question = this.#pendingQuestions.get(message?.rpcId);
-    if (!question) return { accepted: false, reason: 'not-pending' };
+    if (!question || !question.imAvailable) return { accepted: false, reason: 'not-pending' };
     if (message?.result?.ok !== true) {
       if (message?.result?.error?.code !== 'cancelled') {
         return { accepted: false, reason: 'bad-response' };
@@ -910,7 +973,7 @@ class ModernHarnessApi {
 
 /** Create one modern compatibility API per Cordis Host root. */
 export function modernHarnessApi(ctx, { deliveryService } = {}) {
-  const scope = ctx?.root ?? ctx;
+  const scope = rootScope(ctx);
   if (!scope || !['object', 'function'].includes(typeof scope)) {
     throw new TypeError('dsh-im requires a Cordis Host context');
   }

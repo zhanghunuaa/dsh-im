@@ -126,6 +126,10 @@ export function installDeliveryHttp(ctx, service) {
   const route = {
     kind: 'exact',
     path: DELIVERY_HTTP_PATH,
+    // DSH 0.3's WebServer defaults named routes to a required browser Peer.
+    // The documented delivery API is an unauthenticated loopback HTTP endpoint,
+    // so keep the pre-0.3 anonymous admission explicitly.
+    auth: 'anonymous',
     handler: createDeliveryHttpHandler(service),
   };
   return ctx.effect(

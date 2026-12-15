@@ -37,14 +37,30 @@ function reply(rpcId, result) {
   return Response.json({ type: 'server-response', rpcId, result: value });
 }
 
+function resolveFetchRegistry(ctx) {
+  // `ctx.connection` may be a Cordis service proxy whose `fetch` is a getter.
+  // Reading it once inside try/catch both triggers the getter and tolerates a
+  // proxy that has not resolved yet; fall back to an explicitly resolved service.
+  const candidates = [];
+  try { candidates.push(ctx?.connection); } catch { /* unresolved proxy */ }
+  try { candidates.push(ctx?.get?.('connection')); } catch { /* service not ready */ }
+  for (const connection of candidates) {
+    if (!connection) continue;
+    let registry;
+    try { registry = connection.fetch; } catch { continue; }
+    if (typeof registry?.register === 'function') return registry;
+  }
+  return null;
+}
 /** Register an IM channel through the public /api carrier shared by supported DSH releases. */
 export function registerManagementRpc(ctx, channel, handler, { authority } = {}) {
   const policy = resolveRpcAuthority(authority);
   const endpoint = rpcEndpoint(channel);
-  if (typeof ctx?.connection?.fetch?.register !== 'function') {
+  const registry = resolveFetchRegistry(ctx);
+  if (typeof registry?.register !== 'function') {
     throw new TypeError('DSH Host Connection Fetch registry is required');
   }
-  return ctx.connection.fetch.register({
+  return registry.register({
     path: `/api/${endpoint}`,
     methods: ['POST'],
     requestBody: 'buffered',
@@ -71,16 +87,38 @@ export function registerManagementRpc(ctx, channel, handler, { authority } = {})
   });
 }
 
+function managementHttpStatus(cause, endpoint) {
+  if (Number.isInteger(cause?.status) && cause.status >= 100 && cause.status <= 599) return cause.status;
+  // DSH 0.2.x throws a plain Error for HTTP failures. Accept only its exact
+  // transport message for this request, never an arbitrary embedded number.
+  const prefix = `transport failure for /api/${endpoint}: HTTP `;
+  if (!endpoint || typeof cause?.message !== 'string' || !cause.message.startsWith(prefix)) return undefined;
+  const status = Number(cause.message.slice(prefix.length));
+  return Number.isInteger(status) && status >= 100 && status <= 599 && cause.message === `${prefix}${status}`
+    ? status : undefined;
+}
+
+function managementErrorMessage(status) {
+  if (status === 401) return 'DSH 登录状态无效或已过期，请通过有效启动链接重新登录。';
+  if (status === 403) return 'DSH 拒绝了当前管理请求（HTTP 403）。请检查访问权限、可信地址配置及代理设置；若启用了仅本机访问，请按该限制访问。';
+  if (status === 404) return 'DSH 管理接口不存在（HTTP 404），请检查 Host 与插件版本及代理路径，重启后重试。';
+  if (status >= 500) return 'DSH 管理服务暂时异常，请检查服务状态或稍后重试。';
+  return 'DSH 管理请求失败，请检查服务状态和网络连接后重试。';
+}
+
 /** Keep channel UI callers unchanged while using DSH's native correlation and response validation. */
 export async function callManagementRpc(connection, channel, method, payload, signal) {
+  let endpoint;
   try {
-    return await connection.rpc.call('/api', rpcEndpoint(channel), { method, payload }, signal);
+    endpoint = rpcEndpoint(channel);
+    return await connection.rpc.call('/api', endpoint, { method, payload }, signal);
   } catch (cause) {
     if (signal?.aborted || cause?.name === 'AbortError') throw cause;
-    const error = new Error('无法访问 DSH 管理接口，请检查 DSH 连接或重新登录后重试。', { cause });
+    const httpStatus = managementHttpStatus(cause, endpoint);
+    const error = new Error(managementErrorMessage(httpStatus), { cause });
     error.code = 'management-unreachable';
     error.details = { operation: method, stage: 'management.request', occurredAt: new Date().toISOString(),
-      ...(Number.isInteger(cause?.status) && cause.status >= 100 && cause.status <= 599 ? { httpStatus: cause.status } : {}),
+      ...(httpStatus === undefined ? {} : { httpStatus }),
     };
     throw error;
   }

@@ -13,11 +13,9 @@ function OpenImAction({ subject, packageName, onOpen, t }) {
   }, t('打开 IM机器人'));
 }
 
-function ImPluginPage({ renderPanel, onBack, t }) {
+function ImPluginPage({ renderPanel }) {
   return h('div', { className: 'dim-pluginPage' },
     h('div', { className: 'dim-pluginPageContent' },
-      h('button', { type: 'button', className: 'dim-pluginBack', onClick: onBack },
-        h('span', { 'aria-hidden': true }, '‹'), t('返回插件详情')),
       renderPanel()));
 }
 
@@ -34,22 +32,31 @@ function ImSidebarIcon({ size }) {
 
 // Optional services and slots keep the existing settings entry working on
 // older DSH versions. Reuse the same panel through public navigation APIs.
-export function installImPluginPage(ctx, { packageName, renderPanel }) {
-  if (typeof ctx.inject !== 'function') return;
-  ctx.inject(['layout', 'pluginNavigation'], (pageCtx) =>
+export function installImPluginPage(ctx, { packageName, renderPanel, sidebarVisible = false }) {
+  // Wait for the Host's saved preference before adding a navigation row. An
+  // optimistic show would briefly shift the sidebar on every configured start.
+  let visible = sidebarVisible;
+  let updateSidebar = null;
+  const controller = {
+    setSidebarVisible(value) {
+      if (typeof value !== 'boolean') throw new TypeError('visible must be a boolean');
+      visible = value;
+      updateSidebar?.();
+    },
+  };
+  if (typeof ctx.inject !== 'function') return controller;
+  ctx.inject(['layout'], (pageCtx) =>
     pageCtx.slots.inject('main', () => {
       const unregisterPage = pageCtx.slots.register({
         name: 'main', key: IM_MAIN_PANEL_ID, locale: IM_LOCALE_NAMESPACE,
-        inject: () => ({
-          renderPanel,
-          onBack: () => pageCtx.pluginNavigation.openBundle(packageName),
-        }),
+        inject: () => ({ renderPanel }),
       }, ImPluginPage);
-      // The IM panel deliberately keeps no left-sidebar entry: this deployment
-      // reaches it from the plugin detail page and DSH settings instead, and the
-      // sidebar row is removed on request. ImSidebarIcon stays for the settings
-      // and plugin-detail entrances that still reference it.
+      // Site fork: the IM panel deliberately keeps no left-sidebar entry. This
+      // deployment reaches it from the plugin detail page and DSH settings
+      // instead, and the sidebar row stays removed on request. ImSidebarIcon
+      // stays for the settings and plugin-detail entrances that still use it.
       const stopSidebar = () => {};
+      updateSidebar = () => {};
       const stopActions = pageCtx.slots.inject('plugins.detail.actions', () =>
         pageCtx.slots.register({
           name: 'plugins.detail.actions', id: 'xmanrui-dsh-im-open',
@@ -61,8 +68,10 @@ export function installImPluginPage(ctx, { packageName, renderPanel }) {
         }, OpenImAction));
       return () => {
         stopActions();
-        stopSidebar();
+        updateSidebar = null;
+        stopSidebar?.();
         unregisterPage();
       };
     }));
+  return controller;
 }

@@ -302,7 +302,7 @@ test('HarnessClient safely rejects invalid, unregistered, ambiguous, and subagen
   client.rpc = async (method) => {
     if (method === 'workspace.list') {
       if (mode === 'invalid-workspaces') return { items: null, archivedSessionIds: [] };
-      if (mode === 'unregistered') {
+      if (mode === 'unregistered' || mode === 'unknown-session') {
         return {
           items: [{ workspaceId: 'workspace', path: '/tmp/workspace', sessionIds: [] }],
           archivedSessionIds: [],
@@ -325,7 +325,7 @@ test('HarnessClient safely rejects invalid, unregistered, ambiguous, and subagen
       };
     }
     if (method === 'session.list') {
-      if (mode === 'summary-missing') return { items: [] };
+      if (mode === 'summary-missing' || mode === 'unknown-session') return { items: [] };
       return {
         items: [{
           sessionId: 'session-target',
@@ -361,10 +361,18 @@ test('HarnessClient safely rejects invalid, unregistered, ambiguous, and subagen
     client.adoptWorkspaceSession('session-target'),
     (error) => error?.code === 'session-workspace-ambiguous',
   );
+  // A workspace that accounts for the session but has no summary yet is a read
+  // problem, not an unknown id.
   mode = 'summary-missing';
   await assert.rejects(
     client.adoptWorkspaceSession('session-target'),
     (error) => error?.code === 'session-summary-unavailable',
+  );
+  // Nobody knows the id: the answer is "no such session", not "try again later".
+  mode = 'unknown-session';
+  await assert.rejects(
+    client.adoptWorkspaceSession('session-target'),
+    (error) => error?.code === 'session-not-registered',
   );
   mode = 'subagent';
   await assert.rejects(
@@ -918,8 +926,20 @@ test('approval interactions expose only matching tool calls from the active turn
         arguments: { cmd: 'echo code-mode' },
       },
     });
+    emitEvent('ptc-dispatch-tool-frame', {
+      seq: 45,
+      type: 'tool/ptc-dispatch-start',
+      data: {
+        rootCallId: 'run-code-root',
+        parentCallId: 'run-code-root',
+        subCallId: 'run-code-root:ptc:2',
+        name: 'bash',
+        arguments: { command: 'echo ptc' },
+      },
+    });
     emitApproval('matching-approval-rpc', 'matching-approval', 'call-current-0');
     emitApproval('code-mode-approval-rpc', 'code-mode-approval', 'call-code-1');
+    emitApproval('ptc-approval-rpc', 'ptc-approval', 'run-code-root:ptc:2');
     emitApproval('missing-approval-rpc', 'missing-approval', 'call-missing');
     emitApproval('other-turn-approval-rpc', 'other-turn-approval', 'call-other-turn');
     return {};
@@ -947,6 +967,15 @@ test('approval interactions expose only matching tool calls from the active turn
         callId: 'call-code-1',
         name: 'bash',
         arguments: JSON.stringify({ cmd: 'echo code-mode' }),
+      },
+    },
+    {
+      approvalId: 'ptc-approval',
+      hasToolCall: true,
+      toolCall: {
+        callId: 'run-code-root:ptc:2',
+        name: 'bash',
+        arguments: JSON.stringify({ command: 'echo ptc' }),
       },
     },
     {

@@ -2,7 +2,7 @@
 
 **简体中文** · [English](PROACTIVE_DELIVERY.en.md)
 
-主动投递让应用在没有用户新消息的情况下，通过已经接入 DSH-IM 的机器人发送文字消息。调用方只需保存一组稳定的 `botId + targetId`，不需要保存 Harness `sessionId`、聊天引用、消息 ID 或临时 Webhook。
+主动投递让应用在没有用户新消息的情况下，通过已经接入 DSH-IM 的机器人发送文字消息。发送新消息只需一组稳定的 `botId + targetId`。要在同一 Host 中更新飞书卡片，调用方还须保留创建卡片时返回的签名回执和目标键。
 
 九个内置渠道均支持主动投递：微信、飞书、钉钉、企业微信、QQ、Slack、Telegram、Discord 和 WhatsApp。
 
@@ -78,18 +78,56 @@
 
 以后即使编辑并更换群 Chat ID，调用方仍可继续使用同一组 `botId + release-alerts`。
 
-## 私聊会话双向同步
+## 会话双向同步
 
-已保存的私聊目标可以在目标行开启「会话双向同步」，默认关闭。开启后：
+如果机器人已有投递目标，请在「更多机器人设置 → 投递设置」为对应私聊开启「会话双向同步」。如有全局开关未开启，目标下方会列出缺少的选项。点击「前往通用设置 → 投递」，按需勾选「镜像 Web 中输入的消息」和「投递模型回答」，再点击「保存投递设置」。两项默认都关闭，改动会影响所有机器人。只想收到最终回答时，只需开启「投递模型回答」。
 
-1. DSH Web／CLI 向该私聊当前绑定的 Session 提交的用户文字，会以 `[来自 DSH]` 开头发送到私聊。
-2. 该 Turn 成功完成后，按 step 合并的最终助手文字会以 `[DSH 助手]` 开头再发送一次。
-3. IM 用户自己的普通提问和 `/steer` 仍走原回复链，不会被同步逻辑重复发送或转发给其他目标。
-4. 定时任务（`schedule`、`deliveryMode: host`）在绑定 Session 中成功完成后，也会同步最终助手文字；内部提醒提示不会以 `[来自 DSH]` 消息回显到私聊。
+1. 在该聊天里的普通提问和 `/steer` 仍走原回复链，不会被同步逻辑重复发送或转发到其他目标。
+2. 其他来源的 Turn 成功完成后，只投递**最终回答**——最后一次工具调用之后的文字，而不是各 step 拼接的全文，也不是工具调用之前的寒暄：Web GUI 中提交的 Turn、定时任务（`schedule`、`deliveryMode: host`）、待答问题回执，以及 `subagent-settled` 等内部通知发起的 Turn。
+3. 是否把 Web 中输入的文字本身也镜像到聊天、是否投递模型回答，由「通用设置 → 投递」决定；两个前缀图标分别作用于镜像的输入与模型回答。
+4. 只有读者自己在 Web GUI 里提交的文字才会被镜像：Host 注入的上下文快照、定时提醒和内部通知都不会回显，只投递模型回答。镜像发送失败时，该 Turn 的回答也不再投递。
+5. 渠道自己渲染回答时（飞书过程卡片），卡片就是这次投递：最终回答写在卡片里，只有卡片没能确认，才补发一条纯文字。同一条回答因此只会到达聊天一次，不会既在卡片里又以文字重发一遍。两个全局开关关闭时，卡片与文字一起停发，因为两者读的是同一份开关。
+6. 地址在每次投递前从当前绑定读取，因此自动跟随 `/session` 切换与 `/new`；没有绑定的 Session 不会投递，也不会报错，但会写一条不含消息正文的日志（Session、渠道与会话 Key），方便排查为什么聊天没有收到内容。
 
-开关只保存私聊目标，不保存 `sessionId`，因此会自动跟随 `/session` 切换。执行 `/new` 或切换工作区后，状态暂时显示「等待该私聊建立新会话」；该私聊下一次建立 Session 后自动恢复，无需重新开关。
+服务注入不会决定 Turn 的来源：Host 在每个 Turn 前注入的上下文快照、定时提醒与内部通知只是「这是本 Turn 的一条消息」，不会把 Turn 判成服务发起的。只有整个 Turn 都没有一条来自读者（Web 或本聊天）的消息时，才按服务发起的 Turn 投递回答；只要其中一条消息来自本聊天，该 Turn 就由聊天自己回答，同步逻辑完全不投递。
 
-开启要求目标来自该机器人已经聊过、已有当前 Session 的唯一私聊。群聊、Slack Thread、Telegram Topic、Discord 服务器频道和其他无法确认是私聊的目标显示为不可用。显式配置了远程 `harnessBaseUrl` 的渠道也不支持；首版仅同步当前 Host 的文字，不同步图片、文件、卡片、工具过程、审批或历史消息。修改目标类型或平台路由会自动关闭同步，改名不会。
+未配置投递目标的机器人可以直接按 Session 当前绑定的聊天投递。全局开关同样适用。同步审批和提问只面向符合条件的私聊。显式配置了远程 `harnessBaseUrl` 的渠道不支持当前 Host 的会话同步。
+
+### 飞书话题
+
+开启「投递模型回答」后，绑定到飞书群聊或私聊托管话题、原生群话题的 Session 会把最终回答发回原话题。开启「镜像 Web 中输入的消息」后，Web 输入也会发到同一话题。无需为话题创建投递目标，手动投递、同步审批和同步提问的目标范围保持不变。
+
+旧版保存的原生话题可能只有话题 ID。插件会在该话题内查找并核对根消息。若缺少读取权限或无法确认话题，插件会跳过本次投递，避免把内容发到聊天主窗口。可以在原话题中向机器人再发一条消息，让它记录回复位置。发送超时或结果不明时不会自动重发。
+
+### 在 Telegram 回答自动轮次的提问
+
+要在 Telegram 回答 `/goal` 自动续跑时的 `ask_user_question`，请先用 `/session` 绑定会话，在该私聊的投递目标上开启「会话双向同步」，并在「通用设置 → 投递」中至少开启「投递模型回答」或「镜像 Web 中输入的消息」之一。两个全局开关会影响其他绑定聊天。若只需要接收问题和最终回答，可只开启「投递模型回答」。
+
+当一个会话只对应一个符合条件的私聊时，Telegram 和 Web 都能回答，先提交的有效答案生效。单选可点按钮，多选、自由回答或按钮发送失败时可直接回复文字。回答完成、回合取消或聊天解绑后，机器人会移除旧按钮。用 `/new` 或 `/session` 切换会话后，原问题仍可在 Web 中回答。
+
+没有收到问题时，可在 Host 日志中搜索 `synced question`。`sync-disabled` 表示两个全局开关均关闭，`no-private-target` 表示没有匹配的私聊目标，`multiple-chats` 表示存在多个候选聊天。多个候选聊天只接收桌面端答题提醒，提醒不包含题目或选项。
+
+## 投递设置
+
+「通用设置 → 投递」保存的是全局设置，不属于单个机器人，写入 `<dshHome>/integrations/dsh-im/delivery-sync-settings.json`：
+
+```json
+{
+  "version": 1,
+  "deliverySync": {
+    "mirrorUserInput": false,
+    "deliverModelAnswers": false,
+    "inputIcon": "",
+    "modelIcon": ""
+  }
+}
+```
+
+- `mirrorUserInput` 控制是否将 Web 或桌面端输入的文字同步到聊天，默认关闭。关闭后仍可单独开启 `deliverModelAnswers` 接收模型回答。
+- `deliverModelAnswers`：投递「非本聊天发起」的 Turn 的模型回答；默认关闭，与输入镜像一致。全新安装两项都是关闭的；设置文件无法读取时同样按两项关闭处理——协调器只记录一条警告，不会自行开始镜像。
+- `inputIcon` / `modelIcon`：镜像输入与模型回答的前缀图标。去除首尾空白，最长 32 个字符，不允许多行或控制字符；无效值按空字符串处理，空字符串表示不加前缀。非空时消息格式为「图标 + 空行 + 文字」。
+
+同机设置页通过 `settings.delivery-sync.get` / `settings.delivery-sync.set` 读写这份设置（`set` 只应用传入的字段，四个字段都可选）。消息语言通过 `settings.language.set` 在「跟随 DSH 界面语言」与 `zh`／`en`／`ru` 之间切换：显式选择优先于 DSH 界面语言，插件 `language` 选项仍然优先于两者。
 
 ## 九渠道手动填写字段
 
@@ -156,6 +194,24 @@ curl --request POST http://127.0.0.1:3080/api/dsh-im/delivery/messages --header 
 - 目前只有**企业微信智能机器人**实现了主动文件投递：文件先上传为临时素材（平台侧 3 天有效），再以原生文件消息推送。其他渠道返回 `media-unsupported`（HTTP 422）。
 - `fileName` 只用于展示，不能包含路径分隔符。
 
+## 在同一 Host 中更新飞书卡片
+
+同一 Host 的插件可以向已保存的飞书／Lark 群聊或私聊目标创建卡片，后续更新同一条消息。卡片正文按原文展示，保留换行。
+
+调用前请检查 `ctx.dshIm?.cardVersion === 1`。如果检查未通过，请将卡片功能视为不可用。
+
+```js
+const { targetKey } = await ctx.dshIm.describeCardTarget(botId, targetId, { signal });
+const { receipt: cardReceipt } = await ctx.dshIm.deliverCard(botId, targetId, firstText, { targetKey, signal });
+await ctx.dshIm.deliverCard(botId, targetId, updatedText, { targetKey, receipt: cardReceipt, signal });
+```
+
+示例用 `cardReceipt` 保存卡片签名回执 `{ version: 1, targetKey, messageId, proof }`。它与 `sendChecked` 的[普通消息回执](docs/checked-proactive-receipts.md)不能互换。
+
+两种调用均以 `{ sent: true, receipt }` 确认成功。请把完整回执与 `targetKey` 一起保留。该键绑定已验证的机器人账户和保存的目标，改绑后旧键失效。回执签名绑定本条消息 ID 和目标键，同一已加载模块重新挂载后仍可使用。IM 模块重新加载或 Host 重启会轮换内存签名密钥。旧回执或被修改的回执会触发 `error.code === 'invalid-card-receipt'`。
+
+`error.dispatched === false` 表示尚未向 SDK 提交消息写入。提交后如遇取消、超时或缺少成功凭据，会得到 `send-result-unknown`。失败时保留已有绑定。创建结果未知时再次创建可能产生重复卡片。
+
 ## 在同一 Host 的插件中发送
 
 消费插件声明 `dshIm` 注入后，可以直接调用共享服务，不经过 Connection RPC。
@@ -205,7 +261,7 @@ await ctx.dshIm.send(botId, targetId, '# 每日报告\n\n**检查完成**', {
 
 长消息按渠道限制分段。飞书主动卡片保留原有不自动分段的行为，平台拒绝或结果未知时不自动改发文本。其他新增回退仅针对本地格式处理错误或明确的格式拒绝，不重发已成功的分段，不因网络结果未知而改格式重试。旧 Host 可能忽略 `format`，需要加载更新后的插件。
 
-会话同步的最终助手回答请求 Markdown，用户回显继续使用原有默认文字行为。飞书继续使用专用镜像卡片，无法确认最终答案可见时仍走现有纯文本兜底。同步目标范围不变。
+会话同步的最终助手回答请求 Markdown，镜像的 Web 输入使用纯文本。两者都跟随 Session 的当前绑定。飞书话题使用话题内回复，只有飞书明确拒绝卡片格式或大小时，才会在原话题里改发一次纯文本。
 
 同 Host 插件也可以列出某个机器人的已保存目标：
 
@@ -213,6 +269,21 @@ await ctx.dshIm.send(botId, targetId, '# 每日报告\n\n**检查完成**', {
 const targets = await ctx.dshIm.listTargets(botId);
 // [{ targetId, name?, kind, route }, ...]
 ```
+
+同 Host 插件也可以把已知的会话路由注册成投递目标。注册后该 `targetId` 可直接用于 `send`，并出现在设置页的目标列表里。下面以飞书私聊为例，`botId` 必须属于飞书机器人：
+
+```js
+await ctx.dshIm.createTarget(botId, {
+  targetId: 'release-alerts',
+  kind: 'user',
+  route: { openId: 'ou_xxx' },
+  name: '发布提醒',              // 可选
+});
+```
+
+`kind` 和 `route` 必须匹配机器人的渠道，参见[九渠道手动填写字段](#九渠道手动填写字段)。例如飞书群聊使用 `kind: 'group'` 和 `route: { chatId: 'oc_xxx' }`；Telegram 私聊或群聊使用 `kind: 'chat'` 和 `route: { chatId: '123456789' }`，Chat ID 必须是十进制字符串。
+
+`targetId` 已存在时以 `target-conflict` 拒绝；修改或删除已有目标仍走管理 RPC 的 `target.update` / `target.delete`。
 
 同 Host 插件可以通过同一个服务发现已配置机器人：
 
@@ -386,7 +457,7 @@ Connection RPC 默认只允许当前 Host 的回环调用。若 Web profile 明�
 
 ## Companion Plugin 的条件主动发送
 
-same-Host `dshIm` Service 新增 `contractVersion:1`、`describeBot(botId)` 和 `sendChecked(botId,targetId,text,options)`。首版认证账号实现只支持飞书/Lark；其他渠道在实现此契约前明确返回 `capability-unavailable`。现有 `send`、HTTP 与管理 RPC 不变。
+同一 Host 的 `dshIm` 服务提供 `contractVersion: 1`、`describeBot(botId)` 和 `sendChecked(botId, targetId, text, options)`。使用 `describeCardTarget` 和 `deliverCard` 前，请单独检查 `ctx.dshIm?.cardVersion === 1`。首版认证账号实现只支持飞书/Lark。其他渠道在实现此契约前明确返回 `capability-unavailable`。现有 `send`、HTTP 与管理 RPC 不变。
 
 `describeBot` 返回 `{version:1,botId,channel,account:{fingerprint,name?},connected,capabilities}`；`proactive-text-checked` capability 不是用户授权。飞书/Lark 通过 credentials service 解析凭据，并向平台验证当前 Bot Open ID。fingerprint 为按固定字段顺序 `JSON.stringify({provider:'feishu',domain,appId,botOpenId})` 的 UTF-8 小写 SHA-256，不返回凭据或 token；平台身份与已配置的 verified bot 不同则拒绝。Host 启动时账号异步初始化，需要后续刷新 discovery。
 

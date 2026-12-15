@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { DingtalkStateStore } from '../src/channels/dingtalk/state-store.mjs';
 import { DiscordStateStore } from '../src/channels/discord/state-store.mjs';
+import { normalizeEmail } from '../src/channels/email/email-runtime.mjs';
 import { StateStore as FeishuStateStore } from '../src/channels/feishu/state-store.mjs';
 import { QqStateStore } from '../src/channels/qq/state-store.mjs';
 import { SlackStateStore } from '../src/channels/slack/state-store.mjs';
@@ -18,7 +19,11 @@ import {
   createDeliveryAdapter,
   normalizeDeliveryTarget,
 } from '../plugin-src/host/delivery-adapter.mjs';
-import { deliverySuggestionsFromSessions } from '../plugin-src/host/delivery-suggestions.mjs';
+import {
+  deliverySuggestionEntriesFromSessions,
+  deliverySuggestionsFromSessions,
+  privateDeliverySuggestionFromConversationKey,
+} from '../plugin-src/host/delivery-suggestions.mjs';
 
 const TARGETS = {
   weixin: { targetId: 'daily', kind: 'user', route: { toUserId: 'wx-user' } },
@@ -109,7 +114,6 @@ const SESSION_SUGGESTIONS = {
   telegram: {
     sessions: {
       'direct:88': 'session-direct',
-      'group:88': 'session-duplicate-chat',
       'group:-1001234567890:42': 'session-topic',
     },
     suggestions: [
@@ -120,7 +124,6 @@ const SESSION_SUGGESTIONS = {
   discord: {
     sessions: {
       'direct:123456789012345678': 'session-direct',
-      'group:123456789012345678': 'session-duplicate-channel',
       'group:223456789012345678': 'session-thread',
     },
     suggestions: [
@@ -196,6 +199,79 @@ test('all ten delivery adapters validate and forward one stable target', async (
       'send', `bot-${channel}`, target, 'hello', { signal: undefined },
     ]);
   }
+});
+
+test('email Message-IDs and bound sessions never become delivery recipients', async () => {
+  const sessions = {};
+  for (const messageId of [
+    '<m1@mail.example>',
+    '<tencent_0123456789abcdef0123456789abcdef@qq.com>',
+  ]) {
+    const message = normalizeEmail({
+      messageId,
+      from: { value: [{ address: 'user@example.com' }] },
+      text: 'Hello',
+    });
+    assert.equal(message.replyTarget.to, 'user@example.com');
+    assert.equal(message.conversationId, messageId);
+    sessions[`${message.kind}:${message.conversationId}`] = 'session-email';
+  }
+  // Neither unwrapped identifiers nor fixed bindings identify a recipient.
+  sessions['direct:m1@mail.example'] = 'session-unwrapped';
+  sessions['direct:bound:session-fixed'] = 'session-fixed';
+  const adapter = createDeliveryAdapter({
+    channel: 'email',
+    workspaces: { dsBotConversationKeys: () => [] },
+    coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions }) }),
+  });
+
+  assert.deepEqual(await adapter.listSuggestions('bot-email'), []);
+  assert.deepEqual(await adapter.listDsBotConversations('bot-email'), []);
+  for (const key of Object.keys(sessions)) {
+    assert.equal(privateDeliverySuggestionFromConversationKey('email', key), null, key);
+  }
+});
+
+test('email delivery creates and sends explicit recipients without inferring Session sync', async () => {
+  const botId = 'bot-email';
+  const calls = [];
+  let saved;
+  const adapter = createDeliveryAdapter({
+    channel: 'email',
+    workspaces: {
+      createDeliveryTarget: async (id, target) => {
+        assert.equal(id, botId);
+        saved = target;
+        return target;
+      },
+      listDeliveryTargets: () => [saved],
+      deliveryTargetFor: () => saved,
+      setDeliveryTargetSessionSync: () => assert.fail('Email has no recipient-to-session mapping'),
+    },
+    coreController: {
+      async sendProactiveText(...args) { calls.push(args); },
+    },
+    stateFor: async () => ({ snapshot: () => ({
+      sessions: { 'direct:<user@example.com>': 'message-id-session' },
+    }) }),
+  });
+  const target = await adapter.createTarget(botId, {
+    targetId: 'recipient', kind: 'user', route: { address: 'User@Example.COM' },
+  });
+  assert.deepEqual(target, {
+    targetId: 'recipient', kind: 'user', route: { address: 'user@example.com' },
+  });
+  const [listed] = await adapter.listTargets(botId);
+  assert.deepEqual(listed.sessionSync, { enabled: false, state: 'unavailable' });
+  await assert.rejects(adapter.setSessionSync(botId, target.targetId, true), {
+    code: 'session-sync-unavailable',
+  });
+  assert.deepEqual(await adapter.sendText(botId, listed, 'hello'), { sent: true });
+  assert.deepEqual(calls, [[botId, target, 'hello', {}]]);
+  assert.throws(() => adapter.createTarget(botId, {
+    targetId: 'invalid', kind: 'user', route: { address: '<m1@mail.example>' },
+  }), { code: 'invalid-target' });
 });
 
 test('all adapters enable, resolve, and revalidate one private Session target', async () => {
@@ -330,7 +406,7 @@ test('suggestion parser strictly filters malformed keys, de-duplicates routes, a
     'direct:88': 'secret-session-one',
     'group:88': { sessionId: 'secret-session-two', replyToMessageId: 7 },
     'group:-100:42': 'secret-topic-session',
-    'direct:88:7': 'transient-reply-key',
+    'direct:88:7': 'secret-private-topic',
     'group:-100:0': 'invalid-topic',
     'group:not-a-number': 'invalid-chat',
     'other:88': 'wrong-prefix',
@@ -339,10 +415,11 @@ test('suggestion parser strictly filters malformed keys, de-duplicates routes, a
   assert.deepEqual(suggestions, [
     { kind: 'chat', route: { chatId: '88' } },
     { kind: 'topic', route: { chatId: '-100', messageThreadId: 42 } },
+    { kind: 'topic', route: { chatId: '88', messageThreadId: 7 } },
   ]);
   assert.deepEqual(
     suggestions.map((suggestion) => Object.keys(suggestion)),
-    [['kind', 'route'], ['kind', 'route']],
+    [['kind', 'route'], ['kind', 'route'], ['kind', 'route']],
   );
   assert.doesNotMatch(JSON.stringify(suggestions), /session|reply|secret/i);
   assert.deepEqual(deliverySuggestionsFromSessions('telegram', null), []);
@@ -409,4 +486,161 @@ test('channel-specific route kinds stay strict', () => {
     }),
     (error) => error?.code === 'invalid-target',
   );
+});
+
+/**
+ * A Telegram forum topic is a shared room: mirrored text belongs there, but a
+ * question or an approval would be answerable by any member, so both stay in
+ * private chat.
+ */
+function topicAdapter() {
+  const target = {
+    targetId: 'topic', name: 'Daily topic', kind: 'topic',
+    route: { chatId: '-1001234567890', messageThreadId: 42 },
+  };
+  const sessions = { 'group:-1001234567890:42': 'session-topic' };
+  const state = { syncKey: null, sends: [], interactions: [] };
+  const workspaces = {
+    has: () => true,
+    listBotIds: () => ['bot-telegram'],
+    listDeliveryTargets: () => [structuredClone(target)],
+    deliveryTargetFor: (_botId, targetId) => (targetId === target.targetId ? structuredClone(target) : null),
+    listSessionSyncTargets: () => (state.syncKey
+      ? [{ botId: 'bot-telegram', targetId: target.targetId, conversationKey: state.syncKey }]
+      : []),
+    async setDeliveryTargetSessionSync(_botId, _targetId, value) { state.syncKey = value; },
+    createDeliveryTarget() {},
+    updateDeliveryTarget() {},
+    deleteDeliveryTarget() {},
+  };
+  const adapter = createDeliveryAdapter({
+    channel: 'telegram',
+    workspaces,
+    coreController: {
+      async sendProactiveText(...args) { state.sends.push(args); },
+      async presentSessionSyncApproval(...args) { state.interactions.push(['approval', ...args]); return true; },
+      async presentSessionSyncQuestion(...args) { state.interactions.push(['question', ...args]); return true; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions }) }),
+  });
+  return { adapter, target, state };
+}
+
+test('a Telegram forum topic receives mirrored text and never a question or approval', async () => {
+  const { adapter, target, state } = topicAdapter();
+
+  assert.deepEqual((await adapter.listTargets('bot-telegram'))[0].sessionSync, {
+    enabled: false, state: 'off',
+  });
+  assert.deepEqual(await adapter.setSessionSync('bot-telegram', target.targetId, true), {
+    enabled: true, state: 'active',
+  });
+  assert.equal(state.syncKey, 'group:-1001234567890:42');
+
+  // Text follows the group route the channel persisted.
+  assert.deepEqual(
+    await adapter.sendSessionSyncText('bot-telegram', target.targetId, 'session-topic', 'answer'),
+    { sent: true },
+  );
+  assert.deepEqual(state.sends.at(-1), ['bot-telegram', { ...target, targetId: target.targetId }, 'answer', {}]);
+  await assert.rejects(
+    adapter.sendSessionSyncText('bot-telegram', target.targetId, 'another-session', 'answer'),
+    { code: 'session-sync-unavailable' },
+  );
+
+  // A group is not a candidate for a synced question or approval, and both
+  // paths refuse it even when asked directly by target id.
+  assert.deepEqual(await adapter.listSessionSyncTargets('session-topic'), []);
+  const interaction = { respond: async () => {}, withdraw: async () => {} };
+  for (const [method, describe] of [
+    ['presentSessionSyncApproval', 'describeSessionSyncApprovalTarget'],
+    ['presentSessionSyncQuestion', 'describeSessionSyncQuestionTarget'],
+  ]) {
+    await assert.rejects(adapter[method]('bot-telegram', target.targetId, 'session-topic', interaction), {
+      code: 'session-sync-unavailable',
+    }, method);
+    await assert.rejects(adapter[describe]('bot-telegram', target.targetId, 'session-topic'), {
+      code: 'session-sync-unavailable',
+    }, describe);
+  }
+  assert.deepEqual(state.interactions, []);
+
+  assert.deepEqual((await adapter.listTargets('bot-telegram'))[0].sessionSync, {
+    enabled: true, state: 'active',
+  });
+});
+
+test('suggestion entries keep the conversation key each route was learned from', () => {
+  const sessions = {
+    'direct:88': 'secret-session-one',
+    'group:-100:42': 'secret-topic-session',
+    'direct:88:7': 'transient-reply-key',
+    'other:88': 'wrong-prefix',
+  };
+  assert.deepEqual(deliverySuggestionEntriesFromSessions('telegram', sessions), [
+    { suggestion: { kind: 'chat', route: { chatId: '88' } }, conversationKey: 'direct:88' },
+    {
+      suggestion: { kind: 'topic', route: { chatId: '-100', messageThreadId: 42 } },
+      conversationKey: 'group:-100:42',
+    },
+    {
+      suggestion: { kind: 'topic', route: { chatId: '88', messageThreadId: 7 } },
+      conversationKey: 'direct:88:7',
+    },
+  ]);
+  assert.deepEqual(deliverySuggestionEntriesFromSessions('telegram', null), []);
+  assert.deepEqual(deliverySuggestionEntriesFromSessions('unknown', sessions), []);
+});
+
+test('adapters attach the recorded last author as suggestion context', async () => {
+  const workspaces = {
+    has: () => true,
+    listDeliveryTargets: () => [],
+    createDeliveryTarget: async () => {},
+    updateDeliveryTarget: async () => {},
+    deleteDeliveryTarget: async () => {},
+  };
+  const coreController = { async sendProactiveText() {} };
+  // Two conversation keys that resolve to the same telegram route: the
+  // de-duplicated suggestion keeps the context of the key seen first.
+  const sessions = { 'direct:88': 'session-one', 'group:88': 'session-group' };
+  const authors = {
+    'direct:88': { senderId: 'speaker', senderName: 'Speaker One', isBot: false, at: '2026-01-02T03:04:05.000Z' },
+    'group:88': { senderId: 'no-name-speaker', isBot: false, at: '2026-01-03T03:04:05.000Z' },
+  };
+  const adapter = createDeliveryAdapter({
+    channel: 'telegram',
+    workspaces,
+    coreController,
+    stateFor: async () => ({ snapshot: () => ({ sessions, authors }) }),
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-telegram'), [
+    {
+      kind: 'chat',
+      route: { chatId: '88' },
+      context: { speakerName: 'Speaker One', lastSpokeAt: '2026-01-02T03:04:05.000Z' },
+    },
+  ]);
+});
+
+test('adapters skip suggestion context for malformed author records', async () => {
+  const workspaces = {
+    has: () => true,
+    listDeliveryTargets: () => [],
+    createDeliveryTarget: async () => {},
+    updateDeliveryTarget: async () => {},
+    deleteDeliveryTarget: async () => {},
+  };
+  const coreController = { async sendProactiveText() {} };
+  const sessions = { 'direct:88': 'session-one' };
+  const authors = { 'direct:88': 'not-a-record' };
+  const adapter = createDeliveryAdapter({
+    channel: 'telegram',
+    workspaces,
+    coreController,
+    stateFor: async () => ({ snapshot: () => ({ sessions, authors }) }),
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-telegram'), [
+    { kind: 'chat', route: { chatId: '88' } },
+  ]);
 });

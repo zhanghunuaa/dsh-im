@@ -19,11 +19,19 @@ import { installHostLanguageRpc } from './host-language-rpc.mjs';
 import { installDeliveryRpc } from './delivery-rpc.mjs';
 import { installDeliveryHttp } from './delivery-http.mjs';
 import { createDeliveryService } from './delivery-service.mjs';
+import { createDsBotClient } from './ds-bot-client.mjs';
+import { installDsBotQuestionSync } from './ds-bot-question-sync.mjs';
 import { installInboundTtlRpc } from './inbound-ttl-rpc.mjs';
+import { installDeliverySyncRpc } from './delivery-sync-rpc.mjs';
+import { installSidebarSettingsRpc } from './sidebar-settings.mjs';
 import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
-import { installSessionTitlePrefix } from './session-title-prefix.mjs';
+import { deliverySwitchesOff } from '../../src/channels/shared/delivery-sync-settings.mjs';
+import { getDeliverySyncSettingsStore } from '../../src/channels/shared/delivery-sync-settings-store.mjs';
+import { sessionChannelProjection } from './session-channel-projection.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
+import { installChannelListRpc } from './channel-list-rpc.mjs';
+import { rootScope } from './root-scope.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -33,7 +41,11 @@ export const inject = [
 ];
 
 function channelConfig(config, name, deliveryService) {
-  const channel = { ...(config.dshHome ? { dshHome: config.dshHome } : {}), ...config[name] };
+  const channel = {
+    ...(config.dshHome ? { dshHome: config.dshHome } : {}),
+    ...(config.groupByAgentPreset === undefined ? {} : { groupByAgentPreset: config.groupByAgentPreset }),
+    ...config[name],
+  };
   const withAuthority = config.rpcAuthority === undefined
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
@@ -45,6 +57,8 @@ export function createImHostPlugin(internals = {}) {
   const startHostLanguageRpc = internals.installHostLanguageRpc ?? installHostLanguageRpc;
   const startUpdate = internals.installUpdateRpc ?? installUpdateRpc;
   const startInboundTtl = internals.installInboundTtlRpc ?? installInboundTtlRpc;
+  const startDeliverySync = internals.installDeliverySyncRpc ?? installDeliverySyncRpc;
+  const startSidebarSettings = internals.installSidebarSettingsRpc ?? installSidebarSettingsRpc;
   const startInjectedContext = internals.installInjectedContext ?? installInjectedContext;
   const startDelivery = internals.installDeliveryRpc ?? installDeliveryRpc;
   const startDeliveryHttp = internals.installDeliveryHttp ?? installDeliveryHttp;
@@ -65,7 +79,7 @@ export function createImHostPlugin(internals = {}) {
   const startIMessage = internals.applyIMessage ?? applyIMessage;
   const startEmail = internals.applyEmail ?? applyEmail;
   const startMatrix = internals.applyMatrix ?? applyMatrix;
-  const channels = [
+  const allChannels = [
     ['feishu', startFeishu],
     ['weixin', startWeixin],
     ['dingtalk', startDingtalk],
@@ -81,6 +95,14 @@ export function createImHostPlugin(internals = {}) {
     ['matrix', startMatrix],
     ['office', startOffice],
   ];
+  // A narrowed build (DSH_IM_CHANNELS / --channels) stubs every channel it drops
+  // and defines this list; the entries leave the array here, so a stubbed channel
+  // is never reported as an available one. Undefined in dev, tests and the
+  // bundled-everything build.
+  const disabledChannels = new Set(
+    typeof __DSH_IM_DISABLED_CHANNELS__ === 'undefined' ? [] : __DSH_IM_DISABLED_CHANNELS__,
+  );
+  const channels = allChannels.filter(([channel]) => !disabledChannels.has(channel));
   return Object.freeze({
     name,
     inject,
@@ -89,17 +111,57 @@ export function createImHostPlugin(internals = {}) {
         .map(([channel]) => channel)
         .filter((channel) => channel !== 'office'
           && config[channel]?.harnessBaseUrl !== undefined);
-      const deliveryService = makeDeliveryService({ unavailableSessionSyncChannels });
+      const deliveryService = makeDeliveryService({
+        unavailableSessionSyncChannels: unavailableSessionSyncChannels.map((channel) => channel === 'wecomApp' ? 'wecom-app' : channel),
+        dsBot: createDsBotClient(ctx),
+        logger: typeof ctx?.logger === 'function' ? ctx.logger(name) : ctx?.logger,
+        sessionSyncDisabled: async () => {
+          try {
+            return deliverySwitchesOff(await getDeliverySyncSettingsStore(config).get());
+          } catch {
+            // As before, a settings read failure must not disable delivery.
+            return false;
+          }
+        },
+      });
+      if (typeof deliveryService.withdrawSessionQuestions === 'function') {
+        ctx.on?.('dsh-im/session-unbind', (binding) => {
+          deliveryService.withdrawSessionQuestions(binding);
+        }, { global: true });
+      }
+      /** Sessions already reported, so the log stays one line per session. */
+      const describedSessions = new Set();
+      const describeConversationLogged = async (sessionId) => {
+        const described = await deliveryService.describeConversation(sessionId);
+        if (described && !describedSessions.has(sessionId)) {
+          describedSessions.add(sessionId);
+          const log = typeof ctx?.logger === 'function' ? ctx.logger(name) : (ctx?.logger ?? console);
+          try {
+            log?.info?.(`describeConversation session=${sessionId} chat=${described.conversationKey} sender=${described.senderId ?? '-'}`);
+          } catch {
+            // Logging must never break the lookup.
+          }
+        }
+        return described;
+      };
       if (typeof ctx?.provide === 'function') {
         ctx.provide('dshIm', Object.freeze({
           contractVersion: 1,
           receiptVersion: 1,
           inboundVersion: 1,
+          cardVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),
+          describeConversation: (sessionId) => describeConversationLogged(sessionId),
+
+          // Prompt assembly is synchronous, so a caller that needs the identity
+          // before the first step cannot await the async variant.
+          describeConversationSync: (sessionId) => deliveryService.describeConversationSync(sessionId),
           describeBot: (botId) => deliveryService.describeBot(botId),
           sendChecked: (botId, targetId, text, options) => deliveryService.sendChecked(botId, targetId, text, options),
+          describeCardTarget: (botId, targetId, options) => deliveryService.describeCardTarget(botId, targetId, options),
+          deliverCard: (botId, targetId, text, options) => deliveryService.deliverCard(botId, targetId, text, options),
           send: (botId, targetId, text, options) => (
             deliveryService.send(botId, targetId, text, options)
           ),
@@ -107,6 +169,7 @@ export function createImHostPlugin(internals = {}) {
             deliveryService.sendFile(botId, targetId, media, options)
           ),
           listTargets: async (botId) => (await deliveryService.listTargets(botId)).targets,
+          createTarget: (botId, target) => deliveryService.createTarget(botId, target),
           listBots: () => deliveryService.listBots(),
         }));
       }
@@ -135,18 +198,15 @@ export function createImHostPlugin(internals = {}) {
     // command menu a platform stores is already in the interface language.
     const hostLanguage = startHostLanguage(ctx, config);
     await hostLanguage?.ready;
-    const startTitlePrefix = (titleCtx) => {
-      // The installer owns its cleanup through ctx.effect(). Cordis startup
-      // callbacks must not return its controller object as an effect.
-      installSessionTitlePrefix(titleCtx, {
-        logger: typeof titleCtx?.logger === 'function'
-          ? titleCtx.logger('dsh-im:session-title') : (titleCtx?.logger ?? console),
-      });
+    // The registry owns the registration's lifetime. A projection reads
+    // committed events without appending anything to the Session.
+    const registerChannel = async (projectionCtx) => {
+      await projectionCtx.sessionProjections.register(sessionChannelProjection);
     };
     if (typeof ctx?.inject === 'function') {
-      ctx.inject(['sessions'], startTitlePrefix);
-    } else if (ctx?.sessions && typeof ctx.on === 'function') {
-      startTitlePrefix(ctx);
+      ctx.inject(['sessionProjections'], registerChannel);
+    } else if (ctx?.sessionProjections) {
+      await registerChannel(ctx);
     }
     if (typeof ctx?.inject === 'function') {
       ctx.inject(['tools', 'systemPrompt'], (artifactCtx) => {
@@ -174,12 +234,18 @@ export function createImHostPlugin(internals = {}) {
         }
       }
       try {
-        startUpdate(ctx);
+        startUpdate(ctx, { authority: config.rpcAuthority });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate update management; continuing with channels', error);
       }
       try {
+        startSidebarSettings(ctx, { config });
+      } catch (error) {
+        logger.error?.('[dsh-im] failed to activate sidebar settings; continuing with channels', error);
+      }
+      try {
         startInboundTtl(ctx, { config });
+        startDeliverySync(ctx, { config });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate inbound TTL settings; continuing with channels', error);
       }
@@ -187,6 +253,11 @@ export function createImHostPlugin(internals = {}) {
         startDelivery(ctx, deliveryService, { authority: config.rpcAuthority });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate delivery management; continuing with channels', error);
+      }
+      try {
+        installChannelListRpc(ctx, config.rpcAuthority, { dshHome: config.dshHome });
+      } catch (error) {
+        logger.error?.('[dsh-im] failed to activate channel list; continuing with channels', error);
       }
     }
     const failures = [];
@@ -207,8 +278,10 @@ export function createImHostPlugin(internals = {}) {
       try {
         startSessionSync(ctx, deliveryService, {
           logger,
-          inputScope: ctx.root ?? ctx,
+          inputScope: rootScope(ctx),
+          config,
         });
+        installDsBotQuestionSync(ctx, deliveryService, { logger });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate Session sync; continuing with channels', error);
       }

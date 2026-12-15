@@ -1,4 +1,5 @@
 import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
+import { SESSION_NAV_HELP_LINES } from '../shared/command-catalog.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
 import {
   DEFAULT_WEIXIN_MAX_MESSAGE_CHARS,
@@ -22,7 +23,9 @@ import {
   isBatchInputCommand,
 } from '../shared/batch-input.mjs';
 import { runCompactCommand } from '../shared/compact-command.mjs';
+import { runPlanCommand, runGoalCommand } from '../shared/plan-goal-command.mjs';
 import { isClearCommand, runClearCommand } from '../shared/clear-command.mjs';
+import { isResetCommand, runResetCommand } from '../shared/reset-command.mjs';
 import { isHistoryCommand, runHistoryCommand } from '../shared/history-command.mjs';
 import {
   isControlCommand,
@@ -38,6 +41,11 @@ import {
 } from '../shared/preset-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import {
+  isSessionNavCommand,
+  runSessionNavTextCommand,
+} from '../shared/session-nav-command.mjs';
+import { createConversationSession, isNewCommand, newCommandTitle } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -55,15 +63,27 @@ import {
   prefetchInboundFiles,
 } from '../shared/inbound-file.mjs';
 import { rememberConnectionTestTarget } from '../shared/connection-test.mjs';
-import { deliverOutboundArtifacts } from '../shared/semantic/artifact-delivery.mjs';
+import {
+  materializeOutboundArtifact,
+  releaseOutboundArtifact,
+} from '../shared/semantic/artifact.mjs';
+import { sendMaterializedArtifact } from '../shared/semantic/artifact-delivery.mjs';
 import {
   hasReplyReference,
   promptContentForInboundMessage,
 } from '../shared/semantic/reply-reference.mjs';
 import {
+  createArtifactFailureReceipt,
   createDeliveryReceipt,
+  mergeDeliveryReceipts,
   providerMessageIdsFor,
 } from '../shared/semantic/delivery.mjs';
+import {
+  createReplyOutbox,
+  createSendBudget,
+  isContinueReply,
+  WeixinQuotaExceededError,
+} from './reply-outbox.mjs';
 import { recoverAssistantTextByTimestamp } from '../shared/session-reply-recovery.mjs';
 import {
   messageFailureDiagnostic,
@@ -94,13 +114,17 @@ const HELP_TEXT = () => [
   t('/new  开启一个全新会话'),
   t('/compact  压缩当前会话的较早上下文'),
   t('/clear  清空当前会话上下文（保留 Session 绑定和历史记录）'),
+  t('/plan  进入计划模式（/plan off 退出，可附带说明文字）'),
+  t('/goal [目标]  设置目标（clear 清除、edit 修改、pause 暂停、resume 恢复；不带参数查看）'),
   t('/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）'),
   t('/workspace 工作区序号或绝对路径  切换工作区'),
   t('/workspacelist  列出工作区绝对路径'),
   t('/ws、/wsl、/workspaces  工作区命令别名'),
   t('/sessionlist 或 /sessions [工作区序号或绝对路径]  列出会话 ID 和标题'),
+  t('/sessionlist --all  跨工作区汇总会话（每个工作区默认显示 10 个，可用 --limit N 调整）'),
   t('/sessionlist --limit N  仅列出当前工作区前 N 个会话'),
-  t('/session Session ID 或当前工作区序号  将当前聊天绑定到指定会话'),
+  t('/session Session ID、当前工作区序号或标题关键词  将当前聊天绑定到指定会话'),
+  ...SESSION_NAV_HELP_LINES.map((line) => t(line)),
   t('/models  按序号列出所有可用模型'),
   t('/reasoninglist 或 /reasonings  按序号列出当前模型可用推理等级'),
   t('/reasoning [序号、等级ID或 --default]  查看或切换当前推理等级'),
@@ -313,6 +337,8 @@ export class WeixinHarnessBridge {
   #logger;
   #replyTimeoutMs;
   #maxMessageChars;
+  #sendBudget;
+  #replyOutbox;
   #typingKeepaliveMs;
   #signal;
   #queues = new Map();
@@ -368,6 +394,15 @@ export class WeixinHarnessBridge {
     this.#logger = logger;
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#maxMessageChars = maxMessageChars;
+    this.#sendBudget = createSendBudget();
+    this.#replyOutbox = createReplyOutbox({
+      budget: this.#sendBudget,
+      maxTextChars: maxMessageChars,
+      formatNotice: (count) => t(
+        '还有 {count} 条没发出：微信每条用户消息最多回复 10 条，回复「继续」接着发。',
+        { count },
+      ),
+    });
     this.#typingKeepaliveMs = typingKeepaliveMs;
     this.#signal = signal;
     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
@@ -462,6 +497,7 @@ export class WeixinHarnessBridge {
       }
     }
     const commandRunner = isClearCommand(commandText) ? runClearCommand
+      : isResetCommand(commandText) ? runResetCommand
       : isHistoryCommand(commandText) ? runHistoryCommand
       : hasWeixinFileItems(message) ? null : isControlCommand(commandText)
       ? runControlCommand
@@ -559,6 +595,7 @@ export class WeixinHarnessBridge {
       isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
       send: (reply) => this.#sendOutOfBand(key, sender, reply, contextToken, runId),
+      steerReceipt: false,
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),
     });
   }
@@ -800,6 +837,18 @@ export class WeixinHarnessBridge {
       const hasImages = hasInboundImages(promptMessage);
       const hasFiles = hasInboundFiles(promptMessage);
       const hasReply = hasReplyReference(promptMessage);
+      const resumed = this.#replyOutbox.resume(sender, contextToken);
+      if (resumed) {
+        try {
+          await resumed.sending;
+        } catch (error) {
+          this.#logger.warn?.('[dsh-weixin] failed to flush the deferred reply:', error);
+        }
+        if (resumed.asked && !hasImages && !hasFiles && !hasReply && isContinueReply(text)) {
+          await this.#state.markSeen(messageId);
+          return;
+        }
+      }
       if (!text && !hasImages && !hasFiles && !hasReply) {
         await this.#send(sender, t('目前支持文字、图片、文件，以及微信已转成文字的语音消息。'), contextToken, runId);
         await this.#state.markSeen(messageId);
@@ -818,9 +867,32 @@ export class WeixinHarnessBridge {
         await this.#state.markSeen(messageId);
         return;
       }
-      if (!hasImages && !hasFiles && command === '/new') {
-        await this.#state.clearSession(key);
-        await this.#send(sender, t('已开启新会话。请发送你的问题。'), contextToken, runId);
+      if (!hasImages && !hasFiles && isNewCommand(text)) {
+        const created = await createConversationSession({ state: this.#state, harness: this.#harness, key, title: newCommandTitle(text) });
+        await this.#send(sender, created.failed ? t('暂时无法创建新会话，请稍后重试。') : t('已开启新会话。请发送你的问题。'), contextToken, runId);
+        await this.#state.markSeen(messageId);
+        return;
+      }
+      if (!hasImages && !hasFiles && isSessionNavCommand(text)) {
+        const nav = await runSessionNavTextCommand(text, this.#harness, this.#state, key, {
+          signal: this.#signal,
+        });
+        if (nav) {
+          for (const reply of nav.messages ?? [nav.message]) {
+            await this.#send(sender, reply, contextToken, runId);
+          }
+          if (nav.askText) {
+            const followUp = this.#enqueueMessage(
+              { ...message, item_list: [{ type: 1, text_item: { text: nav.askText } }] },
+              `${messageId}-ask`,
+              key,
+            );
+            followUp.catch((error) => {
+              this.#logger.warn?.(`[dsh-im:weixin] follow-up ask after a nav command failed:`, error?.message ?? error);
+              this.#send(sender, t('切换后的提问发送失败，请重试。'), contextToken, runId).catch(() => undefined);
+            });
+          }
+        }
         await this.#state.markSeen(messageId);
         return;
       }
@@ -849,6 +921,36 @@ export class WeixinHarnessBridge {
         return;
       }
 
+      const planCommand = hasImages || hasFiles
+        ? null
+        : await runPlanCommand(
+            text,
+            this.#harness,
+            this.#state,
+            key,
+            { signal: this.#signal },
+          );
+      if (planCommand) {
+        await this.#send(sender, planCommand.message, contextToken, runId);
+        await this.#state.markSeen(messageId);
+        return;
+      }
+
+      const goalCommand = hasImages || hasFiles
+        ? null
+        : await runGoalCommand(
+            text,
+            this.#harness,
+            this.#state,
+            key,
+            { signal: this.#signal },
+          );
+      if (goalCommand) {
+        await this.#send(sender, goalCommand.message, contextToken, runId);
+        await this.#state.markSeen(messageId);
+        return;
+      }
+
       let answer;
       let artifacts = [];
       await this.#startTyping(sender, contextToken);
@@ -869,6 +971,7 @@ export class WeixinHarnessBridge {
         await this.#state.markSeen(messageId);
         promptRecorded = true;
         ({ answer, artifacts = [] } = await askInWorkspaceSession({
+          onNotice: (notice) => this.#send(sender, notice, contextToken, runId, { stopTyping: false }),
           deferredDelivery: () => ({ coordinator: this.#deferred, target: { toUserId: sender } }),
           harness: this.#harness,
           state: this.#state,
@@ -913,25 +1016,17 @@ export class WeixinHarnessBridge {
       const answerText = typeof answer === 'string' && answer.trim()
         ? answer
         : artifacts.length > 0 ? t('结果文件已生成。') : answer;
-      let textDeliveryError = null;
-      let textReceipt = null;
-      try {
-        textReceipt = createDeliveryReceipt({
-          deliveryId: messageId,
-          presentation: 'weixin-text',
-          providerMessageIds: await this.#send(sender, answerText, contextToken, runId),
-        });
-      } catch (error) {
-        textDeliveryError = channelDeliveryFailure(error);
-      }
-      const delivery = await this.#deliverArtifacts(
-        sender,
-        messageId,
+      const {
+        textDeliveryError,
+        delivery,
+      } = await this.#deliverReplyWithOutbox({
+        toUserId: sender,
+        deliveryId: messageId,
+        text: answerText,
         artifacts,
         contextToken,
         runId,
-        textReceipt,
-      );
+      });
       if (textDeliveryError && !delivery.userVisible) throw textDeliveryError;
       if (textDeliveryError && delivery.artifactSendErrors === 0) {
         setLastMessageFailure(
@@ -1310,13 +1405,20 @@ export class WeixinHarnessBridge {
     ).catch(() => undefined);
   }
 
-  async #send(toUserId, text, contextToken, runId, { stopTyping = true } = {}) {
+  async #send(toUserId, text, contextToken, runId, {
+    stopTyping = true,
+    countBudget = true,
+    diagnostic,
+  } = {}) {
     if (stopTyping) await this.#stopTyping();
     contextToken ??= this.#state.contextTokenFor?.(toUserId);
     const providerMessageIds = [];
     const chunks = splitWeixinText(text, this.#maxMessageChars);
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
       const chunk = chunks[chunkIndex];
+      if (countBudget && !this.#sendBudget.consume(toUserId)) {
+        throw new WeixinQuotaExceededError();
+      }
       const sentAt = Date.now();
       try {
         const result = await this.#api.sendText({
@@ -1344,10 +1446,10 @@ export class WeixinHarnessBridge {
       } catch (error) {
         throw weixinSendError(error, {
           baseUrl: this.#baseUrl,
-          text,
+          text: diagnostic?.sourceText ?? text,
           chunk,
-          chunkIndex,
-          chunkCount: chunks.length,
+          chunkIndex: diagnostic?.chunkIndex ?? chunkIndex,
+          chunkCount: diagnostic?.chunkCount ?? chunks.length,
           maxMessageChars: this.#maxMessageChars,
           contextToken,
           runId,
@@ -1515,49 +1617,186 @@ export class WeixinHarnessBridge {
     return this.#startTyping(toUserId, contextToken);
   }
 
-  async #deliverArtifacts(toUserId, replyTo, artifacts, contextToken, runId, baseReceipt) {
-    const sendArtifact = (method, file) => this.#api[method]({
-      baseUrl: this.#baseUrl,
-      token: this.#token,
-      toUserId,
-      file,
-      contextToken,
-      runId,
-      signal: this.#signal,
-    });
-    const delivery = await deliverOutboundArtifacts({
-      artifacts,
-      baseReceipt,
-      deliveryId: replyTo,
-      aggregatePresentation: baseReceipt ? 'weixin-text-and-files' : 'weixin-files',
-      channelKey: 'weixin',
-      signal: this.#signal,
-      sendImage: typeof this.#api.sendImage === 'function'
-        ? (file) => sendArtifact('sendImage', file)
-        : undefined,
-      sendFile: typeof this.#api.sendFile === 'function'
-        ? (file) => sendArtifact('sendFile', file)
-        : undefined,
-      onFailure: (artifact, error) => setLastMessageFailure(this.#status, error, {
-        userMessage: artifactFailureText(artifact?.fileName, error),
-        reason: error?.code,
-      }),
-      sendFailureNotice: (_artifact, _error, failure) => this.#send(
+  async #deliverReplyWithOutbox({
+    toUserId,
+    deliveryId,
+    text,
+    artifacts,
+    contextToken,
+    runId,
+  }) {
+    const sentFiles = [];
+    const failureEntries = [];
+    const textMessageIds = [];
+    let artifactSendErrors = 0;
+    let userVisible = false;
+
+    const notifyArtifactFailure = async (failure, token) => {
+      const ids = await this.#send(
         toUserId,
         messageFailureText(failure),
-        contextToken,
+        token,
         runId,
-      ),
-      logger: this.#logger,
-    });
-    this.#status.artifactsSent = (this.#status.artifactsSent ?? 0)
-      + delivery.artifactsSent;
+        { stopTyping: false },
+      );
+      // These IDs belong only to the failure receipt, not the regular reply.
+      userVisible = true;
+      return ids;
+    };
+
+    const files = [];
+    for (const artifact of artifacts) {
+      try {
+        const file = await materializeOutboundArtifact(artifact, { signal: this.#signal });
+        files.push({ artifact, file });
+      } catch (error) {
+        if (this.#signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+          throw error;
+        }
+        artifactSendErrors += 1;
+        const failure = setLastMessageFailure(this.#status, error, {
+          userMessage: artifactFailureText(artifact?.fileName, error),
+          reason: error?.code,
+        });
+        failureEntries.push({
+          artifactId: artifact?.artifactId ?? 'unknown',
+          deliveryId: artifact?.deliveryKey ?? artifact?.artifactId ?? 'unknown',
+          error,
+          failure,
+        });
+        releaseOutboundArtifact(artifact);
+      }
+    }
+
+    const sendFile = async ({ artifact, file }) => {
+      const request = {
+        baseUrl: this.#baseUrl,
+        token: this.#token,
+        toUserId,
+        file,
+        contextToken: this.#replyOutbox.contextToken(toUserId) ?? contextToken,
+        runId,
+        signal: this.#signal,
+      };
+      try {
+        const { result, presentation } = await sendMaterializedArtifact(file, {
+          signal: this.#signal,
+          sendVideo: typeof this.#api.sendVideo === 'function' ? () => this.#api.sendVideo(request) : undefined,
+          sendImage: typeof this.#api.sendImage === 'function' ? () => this.#api.sendImage(request) : undefined,
+          sendFile: typeof this.#api.sendFile === 'function' ? () => this.#api.sendFile(request) : undefined,
+        });
+        sentFiles.push({ file, result, presentation });
+        return result;
+      } catch (error) {
+        if (this.#signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+          throw error;
+        }
+        artifactSendErrors += 1;
+        const failure = setLastMessageFailure(this.#status, error, {
+          userMessage: artifactFailureText(file?.fileName, error),
+          reason: error?.code,
+        });
+        failureEntries.push({
+          artifactId: file?.artifactId ?? artifact?.artifactId ?? 'unknown',
+          deliveryId: file?.deliveryKey ?? artifact?.deliveryKey ?? 'unknown',
+          error,
+          failure,
+        });
+        return undefined;
+      } finally {
+        releaseOutboundArtifact(artifact);
+      }
+    };
+
+    const api = {
+      sendText: async (value, segment) => {
+        const ids = await this.#send(
+          toUserId,
+          value,
+          this.#replyOutbox.contextToken(toUserId) ?? contextToken,
+          runId,
+          { stopTyping: false, countBudget: false, diagnostic: segment },
+        );
+        textMessageIds.push(...ids);
+        return ids;
+      },
+      sendFile,
+    };
+
+    let textDeliveryError = null;
+    try {
+      await this.#replyOutbox.send(toUserId, text, files, api);
+    } catch (error) {
+      textDeliveryError = channelDeliveryFailure(error);
+    }
+
+    const failureReceipts = [];
+    for (const entry of failureEntries) {
+      let noticeIds = [];
+      if (this.#sendBudget.remaining(toUserId) > 0) {
+        try {
+          noticeIds = await notifyArtifactFailure(
+            entry.failure,
+            this.#replyOutbox.contextToken(toUserId) ?? contextToken,
+          );
+        } catch (noticeError) {
+          this.#logger.warn?.('[dsh-weixin] unable to send the artifact failure notice:', noticeError);
+        }
+      }
+      const failureReceipt = createArtifactFailureReceipt({
+        artifactId: entry.artifactId,
+        deliveryId: entry.deliveryId,
+        error: entry.error,
+        providerMessageIds: noticeIds,
+      });
+      failureReceipts.push(failureReceipt);
+      if (noticeIds.length > 0 || failureReceipt.artifacts[0]?.outcome === 'unknown') {
+        userVisible = true;
+      }
+    }
+    if (!textDeliveryError && textMessageIds.length > 0) userVisible = true;
+    if (sentFiles.length > 0) userVisible = true;
+
+    this.#status.artifactsSent = (this.#status.artifactsSent ?? 0) + sentFiles.length;
     this.#status.artifactSendErrors = (this.#status.artifactSendErrors ?? 0)
-      + delivery.artifactSendErrors;
+      + artifactSendErrors;
+
+    const receipts = [];
+    if (textMessageIds.length > 0) {
+      receipts.push(createDeliveryReceipt({
+        deliveryId,
+        presentation: 'weixin-text',
+        providerMessageIds: [...new Set(textMessageIds)],
+      }));
+    }
+    for (const sent of sentFiles) {
+      receipts.push(createDeliveryReceipt({
+        deliveryId: sent.file.deliveryKey,
+        presentation: `weixin-${sent.presentation}`,
+        providerMessageIds: providerMessageIdsFor(sent.result),
+        artifacts: [{ artifactId: sent.file.artifactId, outcome: 'sent' }],
+      }));
+    }
+    receipts.push(...failureReceipts);
+    let receipt = null;
+    if (receipts.length === 1) {
+      [receipt] = receipts;
+    } else if (receipts.length > 1) {
+      receipt = mergeDeliveryReceipts({
+        deliveryId,
+        presentation: textMessageIds.length > 0 ? 'weixin-text-and-files' : 'weixin-files',
+        receipts,
+      });
+    }
+
     return {
-      receipt: delivery.receipt,
-      userVisible: delivery.userVisible,
-      artifactSendErrors: delivery.artifactSendErrors,
+      textDeliveryError,
+      delivery: {
+        receipt,
+        userVisible,
+        artifactSendErrors,
+      },
     };
   }
+
 }

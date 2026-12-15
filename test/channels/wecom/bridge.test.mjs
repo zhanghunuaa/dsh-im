@@ -1,5 +1,6 @@
 import { loadDeferredImages } from '../../helpers/deferred-images.mjs';
 import assert from 'node:assert/strict';
+import { createCipheriv } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,6 +25,9 @@ import {
   COMMAND_PERMISSION_DENIED_MESSAGE,
   directAccessPolicy,
 } from '../access-policy-fixture.mjs';
+import { keepEventLoopAlive } from '../../helpers/loop-keeper.mjs';
+
+keepEventLoopAlive();
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -31,6 +35,19 @@ const PNG_1X1 = Buffer.from(
 );
 const INITIAL_THINKING_TEXT = '正在思考中…';
 const INITIAL_THINKING_STREAM = `<think>${INITIAL_THINKING_TEXT}`;
+const MEDIA_AES_KEY = Buffer.from('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'hex');
+
+function encryptWecomMedia(plain, key = MEDIA_AES_KEY) {
+  const cipher = createCipheriv('aes-256-cbc', key, key.subarray(0, 16));
+  return Buffer.concat([cipher.update(plain), cipher.final()]);
+}
+
+function unsupportedProtocolError() {
+  return Object.assign(
+    new TypeError('Protocol "https:" not supported. Expected "http:"'),
+    { code: 'ERR_INVALID_PROTOCOL' },
+  );
+}
 
 function streamPreview(answer, thinking = INITIAL_THINKING_TEXT) {
   return `<think>${thinking}</think>\n${answer}`;
@@ -96,41 +113,6 @@ test('Enterprise WeChat native image adapter marks an unacknowledged message as 
   }, { timeoutMs: 20 }), (error) => error.code === 'artifact-delivery-uncertain');
 });
 
-test('Enterprise WeChat native video adapter uploads and sends a video media message', async () => {
-  const calls = [];
-  const result = { body: { msgid: 'wecom-video-1', errcode: 0 } };
-  const file = {
-    artifactId: 'video-artifact',
-    deliveryKey: 'video-delivery',
-    fileName: 'clip.mp4',
-    mediaType: 'video/mp4',
-    bytes: Buffer.from('video-bytes'),
-  };
-  const returned = await sendWecomVideo({
-    uploadMedia: async (bytes, options) => {
-      calls.push({ operation: 'upload', bytes: Buffer.from(bytes), options });
-      return { media_id: 'video-media-1' };
-    },
-    sendMediaMessage: async (chatId, type, mediaId, videoOptions) => {
-      calls.push({ operation: 'send', chatId, type, mediaId, videoOptions });
-      return result;
-    },
-  }, 'chat-1', file, { videoOptions: { title: 'clip.mp4' } });
-
-  assert.equal(returned, result);
-  assert.deepEqual(calls, [{
-    operation: 'upload',
-    bytes: Buffer.from('video-bytes'),
-    options: { type: 'video', filename: 'clip.mp4' },
-  }, {
-    operation: 'send',
-    chatId: 'chat-1',
-    type: 'video',
-    mediaId: 'video-media-1',
-    videoOptions: { title: 'clip.mp4' },
-  }]);
-});
-
 test('Enterprise WeChat sends an image artifact as a native image message', async (t) => {
   const artifact = await committedArtifact(t, 'native.png', PNG_1X1, 'native-image');
   const uploads = [];
@@ -176,53 +158,6 @@ test('Enterprise WeChat sends an image artifact as a native image message', asyn
   assert.equal(receipt.artifacts[0].artifactId, artifact.artifactId);
   assert.equal(receipt.artifacts[0].outcome, 'sent');
   assert.equal(receipt.providerMessageIds.includes('wecom-image'), true);
-});
-
-test('Enterprise WeChat sends a video artifact as a native video message', async (t) => {
-  const artifact = await committedArtifact(t, 'clip.mp4', Buffer.from('native-video'), 'native-video');
-  const uploads = [];
-  const messages = [];
-  const bridge = new WecomHarnessBridge({
-    client: {
-      replyStream: async (_source, _streamId, _content, finish) => (
-        finish ? { body: { msgid: 'wecom-video-text' } } : undefined
-      ),
-      replyStreamNonBlocking: async () => {},
-      sendMessage: async () => {},
-      uploadMedia: async (bytes, options) => {
-        uploads.push({ bytes: Buffer.from(bytes), options });
-        return { media_id: 'native-video-media' };
-      },
-      sendMediaMessage: async (chatId, type, mediaId, videoOptions) => {
-        messages.push({ chatId, type, mediaId, videoOptions });
-        return { body: { msgid: 'wecom-video', errcode: 0 } };
-      },
-    },
-    generateStreamId: () => 'native-video-stream',
-    harness: {
-      sessionExists: async () => true,
-      ask: async (_sessionId, _text, options) => {
-        await options.onArtifact(artifact);
-        return '视频已生成。';
-      },
-    },
-    state: state(),
-  });
-
-  const receipt = await bridge.accept(frame({ msgid: 'wecom-native-video' }));
-
-  assert.deepEqual(uploads, [{
-    bytes: Buffer.from('native-video'),
-    options: { type: 'video', filename: 'clip.mp4' },
-  }]);
-  assert.deepEqual(messages, [{
-    chatId: 'member-1',
-    type: 'video',
-    mediaId: 'native-video-media',
-    videoOptions: { title: 'clip.mp4' },
-  }]);
-  assert.equal(receipt.artifacts[0].outcome, 'sent');
-  assert.equal(receipt.providerMessageIds.includes('wecom-video'), true);
 });
 
 test('Enterprise WeChat falls back to a file after a definite native-image rejection', async (t) => {
@@ -538,7 +473,12 @@ test('Enterprise WeChat does not download quoted images for local commands or de
   assert.equal(asks, 0);
   assert.equal(cleared, 1);
   assert.deepEqual(commands, ['/compact']);
-  assert.equal(transport.streamed.some(({ content }) => content.includes('用法：/workspace')), true);
+  // Bare /workspace is the merged listing command now; this fixture's harness does
+  // not expose listWorkspaces, so the explicit degradation text is what surfaces.
+  assert.equal(
+    transport.streamed.some(({ content }) => content.includes('当前机器人暂不支持列出工作区。')),
+    true,
+  );
   assert.equal(transport.streamed.some(({ content }) => content.includes('用法：/session')), true);
 });
 
@@ -1211,79 +1151,172 @@ test('Enterprise WeChat exposes native file callbacks through the SDK downloader
   }]);
 });
 
-test('Enterprise WeChat exposes native video callbacks through the SDK downloader', async () => {
-  const calls = [];
-  const bytes = Buffer.from('wecom-native-video');
+test('Enterprise WeChat downloads an encrypted file through fetch when the SDK rejects the https URL', async () => {
+  const plain = Buffer.from('wecom report payload');
+  const aeskey = MEDIA_AES_KEY.toString('base64');
+  const fetched = [];
   const message = wecomInboundMessage(frame({
-    msgid: 'wecom-video-normalize',
-    msgtype: 'video',
+    msgtype: 'file',
     text: undefined,
-    video: {
-      url: 'https://wecom.example/encrypted-video',
-      aeskey: 'video-specific-key',
+    file: {
+      url: 'https://wecom.example/fetch-fallback',
+      aeskey,
+      filename: '企业微信报告.pdf',
     },
   }), {
-    downloadFile: async (url, aeskey) => {
-      calls.push({ url, aeskey });
-      return { buffer: bytes };
+    downloadFile: async () => { throw unsupportedProtocolError(); },
+  }, {
+    fetchImpl: async (url) => {
+      fetched.push(String(url));
+      return new Response(encryptWecomMedia(plain), { status: 200 });
     },
   });
 
-  assert.equal(message.content, '[视频]');
-  assert.deepEqual(message.images, []);
   assert.equal(message.files.length, 1);
-  assert.equal(message.files[0].name, 'video.mp4');
-  assert.equal(message.files[0].mediaType, 'video/mp4');
-  assert.equal(calls.length, 0, 'video download stays lazy at normalization time');
-  assert.deepEqual(await message.files[0].load({}), {
-    data: bytes,
-    name: 'video.mp4',
-    mediaType: 'video/mp4',
-  });
-  assert.deepEqual(calls, [{
-    url: 'https://wecom.example/encrypted-video',
-    aeskey: 'video-specific-key',
-  }]);
+  assert.deepEqual(await message.files[0].load({}), { data: plain });
+  assert.deepEqual(fetched, ['https://wecom.example/fetch-fallback']);
 });
 
-test('Enterprise WeChat runs a turn for a video message instead of the unsupported notice', async () => {
+test('Enterprise WeChat keeps a non-protocol SDK download failure instead of retrying it over fetch', async () => {
+  let fetched = 0;
+  const message = wecomInboundMessage(frame({
+    msgtype: 'file',
+    text: undefined,
+    file: { url: 'https://wecom.example/decrypt-failure', aeskey: 'bad-key' },
+  }), {
+    downloadFile: async () => { throw new Error('decryption failed'); },
+  }, {
+    fetchImpl: async () => {
+      fetched += 1;
+      return new Response(Buffer.alloc(0), { status: 200 });
+    },
+  });
+
+  await assert.rejects(message.files[0].load({}), /decryption failed/u);
+  assert.equal(fetched, 0);
+});
+
+test('Enterprise WeChat bridge downloads images through the injected fetch after an SDK protocol failure', async () => {
   const transport = testClient();
-  const downloads = [];
-  transport.client.downloadFile = async (url, aeskey) => {
-    downloads.push({ url, aeskey });
-    return { buffer: Buffer.from('video-bytes') };
-  };
-  let promptText;
-  let promptFiles;
+  transport.client.downloadFile = async () => { throw unsupportedProtocolError(); };
+  const fetched = [];
+  let prompt;
   const bridge = new WecomHarnessBridge({
     client: transport.client,
-    generateStreamId: () => 'video-stream',
+    fetchImpl: async (url) => {
+      fetched.push(String(url));
+      return new Response(encryptWecomMedia(PNG_1X1), { status: 200 });
+    },
     harness: {
       sessionExists: async () => true,
-      ask: async (_sessionId, prompt, options) => {
-        promptText = prompt;
-        promptFiles = options.files;
-        return '已收到视频';
+      ask: async (_sessionId, content, options) => {
+        prompt = await loadDeferredImages(content, options);
+        return '图片识别完成';
       },
     },
     state: state(),
   });
 
   await bridge.accept(frame({
-    msgid: 'wecom-video-inbound',
-    msgtype: 'video',
+    msgid: 'fetch-fallback-image',
+    msgtype: 'image',
     text: undefined,
-    video: {
-      url: 'https://wecom.example/encrypted-video',
-      aeskey: 'video-key',
+    image: { url: 'https://wecom.example/fallback-image', aeskey: MEDIA_AES_KEY.toString('base64') },
+  }));
+
+  assert.deepEqual(fetched, ['https://wecom.example/fallback-image']);
+  const image = prompt.find((part) => part.type === 'image');
+  assert.equal(image?.mediaType, 'image/png');
+});
+
+test('Enterprise WeChat exposes a file that a reply quotes as a downloadable attachment', async () => {
+  const calls = [];
+  const bytes = Buffer.from('quoted-wecom-document');
+  const message = wecomInboundMessage(frame({
+    msgid: 'wecom-quoted-file',
+    text: { content: '按这份文档继续' },
+    quote: {
+      msgtype: 'file',
+      file: { url: 'https://wecom.example/quoted-file', aeskey: 'quoted-file-key' },
+    },
+  }), {
+    downloadFile: async (url, aeskey) => {
+      calls.push({ url, aeskey });
+      return { buffer: bytes, filename: '引用文档.pdf' };
+    },
+  });
+
+  assert.equal(message.content, '按这份文档继续');
+  assert.deepEqual(message.files, []);
+  assert.deepEqual(message.replyTo.attachments, [{ kind: 'file' }]);
+  assert.equal(message.replyTo.files.length, 1);
+  assert.equal(calls.length, 0, 'quoted file download stays lazy at normalization time');
+  assert.deepEqual(await message.replyTo.files[0].load({}), {
+    data: bytes,
+    name: '引用文档.pdf',
+  });
+  assert.deepEqual(calls, [{
+    url: 'https://wecom.example/quoted-file',
+    aeskey: 'quoted-file-key',
+  }]);
+});
+
+test('Enterprise WeChat leaves text quotes without quoted-file sources', () => {
+  const message = wecomInboundMessage(frame({
+    msgid: 'wecom-quoted-text',
+    text: { content: '继续' },
+    quote: { msgtype: 'text', text: { content: '上一句' } },
+  }), {});
+
+  assert.equal(message.replyTo.files, undefined);
+  assert.deepEqual(message.replyTo, { content: '上一句' });
+});
+
+test('Enterprise WeChat bridge stages a quoted file for the current Harness turn', async () => {
+  const transport = testClient();
+  const bytes = Buffer.from('wecom-quoted-turn-file');
+  const downloads = [];
+  const turns = [];
+  transport.client.downloadFile = async (url, aeskey) => {
+    downloads.push({ url, aeskey });
+    return { buffer: bytes, filename: '引用报告.pdf' };
+  };
+  const bridge = new WecomHarnessBridge({
+    client: transport.client,
+    generateStreamId: () => 'quoted-file-stream',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (sessionId, prompt, options) => {
+        const downloadsAtAsk = downloads.length;
+        const loaded = await options.files[0].load({ signal: options.signal });
+        turns.push({ sessionId, prompt, downloadsAtAsk, files: options.files, loaded });
+        return '文档已收到';
+      },
+    },
+    state: state(),
+  });
+
+  await bridge.accept(frame({
+    msgid: 'wecom-quoted-file-turn',
+    text: { content: '总结这份文档' },
+    quote: {
+      msgtype: 'file',
+      file: { url: 'https://wecom.example/quoted-turn', aeskey: 'quoted-turn-key' },
     },
   }));
 
-  assert.equal(promptText, '[视频]');
-  assert.equal(promptFiles.length, 1);
-  assert.equal(promptFiles[0].name, 'video.mp4');
-  assert.equal(downloads.length, 1);
-  assert.equal(transport.streamed.at(-1).content.includes('已收到视频'), true);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].downloadsAtAsk, 1, 'quoted file starts downloading when the message is accepted');
+  assert.equal(turns[0].files.length, 1);
+  assert.deepEqual(turns[0].loaded, { data: bytes, name: '引用报告.pdf' });
+  assert.match(turns[0].prompt[0].text, /<dsh_im_reply_to>/);
+  assert.doesNotMatch(turns[0].prompt[0].text, /quoted-turn/);
+  assert.deepEqual(turns[0].prompt.at(-1), { type: 'text', text: '总结这份文档' });
+  assert.deepEqual(downloads, [{
+    url: 'https://wecom.example/quoted-turn',
+    aeskey: 'quoted-turn-key',
+  }]);
+  assert.equal(transport.streamed.at(-1).content, '文档已收到');
 });
 
 test('Enterprise WeChat applies the unified access policy before attachments or Harness work', async () => {
@@ -2876,4 +2909,177 @@ test('Enterprise WeChat clears a submitted batch when the Harness turn is stoppe
 
   await bridge.accept(frame({ msgid: 'stopped-cancel', text: { content: '/cancel' } }));
   assert.match(transport.streamed.at(-1).content, /没有正在进行的批量输入/);
+});
+
+ test('quoted WeCom files share the fetch fallback and cancellation signal', async () => {
+  const controller = new AbortController();
+  const plain = Buffer.from('quoted encrypted report');
+  let actualSignal;
+  const message = wecomInboundMessage(frame({
+    quote: { msgtype: 'file', file: { url: 'https://wecom.example/quote', aeskey: MEDIA_AES_KEY.toString('base64') } },
+  }), { downloadFile: async () => { throw unsupportedProtocolError(); } }, {
+    fetchImpl: async (_url, { signal }) => {
+      actualSignal = signal;
+      return new Response(encryptWecomMedia(plain));
+    },
+  });
+  assert.deepEqual(await message.replyTo.files[0].load({ signal: controller.signal }), { data: plain });
+  assert.equal(actualSignal, controller.signal);
+});
+
+test('Enterprise WeChat native video adapter uploads and sends a video media message', async () => {
+  const calls = [];
+  const result = { body: { msgid: 'wecom-video-1', errcode: 0 } };
+  const file = {
+    artifactId: 'video-artifact',
+    deliveryKey: 'video-delivery',
+    fileName: 'clip.mp4',
+    mediaType: 'video/mp4',
+    bytes: Buffer.from('video-bytes'),
+  };
+  const returned = await sendWecomVideo({
+    uploadMedia: async (bytes, options) => {
+      calls.push({ operation: 'upload', bytes: Buffer.from(bytes), options });
+      return { media_id: 'video-media-1' };
+    },
+    sendMediaMessage: async (chatId, type, mediaId, videoOptions) => {
+      calls.push({ operation: 'send', chatId, type, mediaId, videoOptions });
+      return result;
+    },
+  }, 'chat-1', file, { videoOptions: { title: 'clip.mp4' } });
+
+  assert.equal(returned, result);
+  assert.deepEqual(calls, [{
+    operation: 'upload',
+    bytes: Buffer.from('video-bytes'),
+    options: { type: 'video', filename: 'clip.mp4' },
+  }, {
+    operation: 'send',
+    chatId: 'chat-1',
+    type: 'video',
+    mediaId: 'video-media-1',
+    videoOptions: { title: 'clip.mp4' },
+  }]);
+});
+
+test('Enterprise WeChat sends a video artifact as a native video message', async (t) => {
+  const artifact = await committedArtifact(t, 'clip.mp4', Buffer.from('native-video'), 'native-video');
+  const uploads = [];
+  const messages = [];
+  const bridge = new WecomHarnessBridge({
+    client: {
+      replyStream: async (_source, _streamId, _content, finish) => (
+        finish ? { body: { msgid: 'wecom-video-text' } } : undefined
+      ),
+      replyStreamNonBlocking: async () => {},
+      sendMessage: async () => {},
+      uploadMedia: async (bytes, options) => {
+        uploads.push({ bytes: Buffer.from(bytes), options });
+        return { media_id: 'native-video-media' };
+      },
+      sendMediaMessage: async (chatId, type, mediaId, videoOptions) => {
+        messages.push({ chatId, type, mediaId, videoOptions });
+        return { body: { msgid: 'wecom-video', errcode: 0 } };
+      },
+    },
+    generateStreamId: () => 'native-video-stream',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, _text, options) => {
+        await options.onArtifact(artifact);
+        return '视频已生成。';
+      },
+    },
+    state: state(),
+  });
+
+  const receipt = await bridge.accept(frame({ msgid: 'wecom-native-video' }));
+
+  assert.deepEqual(uploads, [{
+    bytes: Buffer.from('native-video'),
+    options: { type: 'video', filename: 'clip.mp4' },
+  }]);
+  assert.deepEqual(messages, [{
+    chatId: 'member-1',
+    type: 'video',
+    mediaId: 'native-video-media',
+    videoOptions: { title: 'clip.mp4' },
+  }]);
+  assert.equal(receipt.artifacts[0].outcome, 'sent');
+  assert.equal(receipt.providerMessageIds.includes('wecom-video'), true);
+});
+
+test('Enterprise WeChat exposes native video callbacks through the SDK downloader', async () => {
+  const calls = [];
+  const bytes = Buffer.from('wecom-native-video');
+  const message = wecomInboundMessage(frame({
+    msgid: 'wecom-video-normalize',
+    msgtype: 'video',
+    text: undefined,
+    video: {
+      url: 'https://wecom.example/encrypted-video',
+      aeskey: 'video-specific-key',
+    },
+  }), {
+    downloadFile: async (url, aeskey) => {
+      calls.push({ url, aeskey });
+      return { buffer: bytes };
+    },
+  });
+
+  assert.equal(message.content, '[视频]');
+  assert.deepEqual(message.images, []);
+  assert.equal(message.files.length, 1);
+  assert.equal(message.files[0].name, 'video.mp4');
+  assert.equal(message.files[0].mediaType, 'video/mp4');
+  assert.equal(calls.length, 0, 'video download stays lazy at normalization time');
+  assert.deepEqual(await message.files[0].load({}), {
+    data: bytes,
+    name: 'video.mp4',
+    mediaType: 'video/mp4',
+  });
+  assert.deepEqual(calls, [{
+    url: 'https://wecom.example/encrypted-video',
+    aeskey: 'video-specific-key',
+  }]);
+});
+
+test('Enterprise WeChat runs a turn for a video message instead of the unsupported notice', async () => {
+  const transport = testClient();
+  const downloads = [];
+  transport.client.downloadFile = async (url, aeskey) => {
+    downloads.push({ url, aeskey });
+    return { buffer: Buffer.from('video-bytes') };
+  };
+  let promptText;
+  let promptFiles;
+  const bridge = new WecomHarnessBridge({
+    client: transport.client,
+    generateStreamId: () => 'video-stream',
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, prompt, options) => {
+        promptText = prompt;
+        promptFiles = options.files;
+        return '已收到视频';
+      },
+    },
+    state: state(),
+  });
+
+  await bridge.accept(frame({
+    msgid: 'wecom-video-inbound',
+    msgtype: 'video',
+    text: undefined,
+    video: {
+      url: 'https://wecom.example/encrypted-video',
+      aeskey: 'video-key',
+    },
+  }));
+
+  assert.equal(promptText, '[视频]');
+  assert.equal(promptFiles.length, 1);
+  assert.equal(promptFiles[0].name, 'video.mp4');
+  assert.equal(downloads.length, 1);
+  assert.equal(transport.streamed.at(-1).content.includes('已收到视频'), true);
 });

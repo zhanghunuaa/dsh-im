@@ -3,8 +3,9 @@ import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-mes
 import { isPermissionCommand, runPermissionCommand } from '../shared/permission-command.mjs';
 import { randomUUID } from 'node:crypto';
 import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
-import QRCode from 'qrcode';
+import QRCode from '../shared/qrcode.mjs';
 import { waitForFeishuOperation } from './feishu-channel.mjs';
+import { startNewConversation, isNewCommand, newCommandTitle } from '../shared/new-command.mjs';
 import {
   conversationKey,
   conversationScope,
@@ -16,6 +17,7 @@ import {
   managedTopicKey,
   managedTopicRoot,
   splitText,
+  stripLocalImageMarkdown,
 } from './message-utils.mjs';
 import {
   hasInboundImages,
@@ -36,7 +38,8 @@ import {
   validHarnessQuestion,
 } from '../shared/harness-question.mjs';
 import { HarnessApprovalQueue } from '../shared/harness-approval.mjs';
-import { AssistantTextAccumulator, textFromHarnessContent } from '../shared/harness-client.mjs';
+import { accumulateFinalAssistantText, AssistantTextAccumulator, textFromHarnessContent } from '../shared/harness-client.mjs';
+import { guardAssistantText } from '../shared/assistant-text-guard.mjs';
 import { registerSessionSyncMirror } from '../shared/session-sync-registry.mjs';
 import { extractCompletedTurnAnswer } from '../shared/deferred-delivery.mjs';
 import {
@@ -47,6 +50,7 @@ import {
 } from '../shared/batch-input.mjs';
 import { runCompactCommand } from '../shared/compact-command.mjs';
 import { isClearCommand, runClearCommand } from '../shared/clear-command.mjs';
+import { isResetCommand, runResetCommand } from '../shared/reset-command.mjs';
 import { isHistoryCommand, runHistoryCommand } from '../shared/history-command.mjs';
 import {
   isControlCommand,
@@ -62,12 +66,17 @@ import {
   runPresetCommand,
 } from '../shared/preset-command.mjs';
 import {
+  boundSessionIdFor,
   parseSessionListArgument,
   resolveSessionListWorkspace,
   runWorkspaceCommand,
   workspacePathSnapshot,
 } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import {
+  isSessionNavCommand,
+  runSessionNavTextCommand,
+} from '../shared/session-nav-command.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
 import {
   captureContextEnhancement,
@@ -95,6 +104,7 @@ import { isSharedLocalCommand } from '../shared/command-permission.mjs';
 import {
   MENU_PAGE_SIZE,
   PRESET_FOLLOW_DEFAULT_SENTINEL,
+  REASONING_DEFAULT_SENTINEL,
   STEER_CUSTOM_SENTINEL,
   approvalCard,
   completionCard,
@@ -126,6 +136,7 @@ import {
   normalizeFeishuStepPushMode,
   normalizeFeishuStepCardPanels,
 } from './step-push-mode.mjs';
+import { normalizeReplyContent } from '../shared/reply-content.mjs';
 import { FeishuLiveCot } from './live-cot.mjs';
 
 // Lazily evaluated: t() must run after setImHostLanguage, not at import time.
@@ -136,6 +147,8 @@ const ROOT_CANDIDATE_TTL_MS = 30 * 60_000;
 /** Bound main-feed roots awaiting a topic so silent drops cannot grow them. */
 const MAX_ROOT_CANDIDATES = 512;
 const MAX_TOPIC_ANCHORS = 4_000;
+/** Conversations remembered as auto-continued-round delivery targets (LRU). */
+const MAX_CONVERSATION_ROUTES = 512;
 
 const MENU_COMMAND = /^\/m(?:enu)?$/i;
 const REPAIR_COMMAND_PREFIX = /^\/repair(?:\s|$)/i;
@@ -144,7 +157,9 @@ const WATCH_COMMAND = /^\/watch(?:\s+([^\s]+))?$/i;
 const UNWATCH_COMMAND = /^\/unwatch(?:\s+([^\s]+))?$/i;
 const WATCHLIST_COMMAND = /^\/watchlist$/i;
 const SESSION_LIST_PREFIX = /^\/(?:sessionlist|sessions)(?:\s|$)/i;
-const WORKSPACE_LIST_COMMAND = /^\/(?:workspacelist|workspaces|wsl)$/i;
+const WORKSPACE_LIST_COMMAND = /^\/(?:workspacelist|workspaces|wsl)(?:\s+all)?$/i;
+// After the merge a bare /workspace or /ws opens the same picker card.
+const BARE_WORKSPACE_COMMAND = /^\/(?:workspace|ws)$/i;
 const NUMBER_REPLY = /^\d{1,2}$/;
 /** A displayed menu stays number-tappable for this long. */
 const MENU_TTL_MS = 10 * 60_000;
@@ -215,6 +230,18 @@ const MIRROR_CHECK_MS = 30_000;
 const MIRROR_STALE_MS = 14 * 24 * 60 * 60_000;
 const MIRROR_RECOVERY_MAX_FAILURES = 20;
 
+/**
+ * The one-line label an auto-continued round shows in the conversation. The
+ * Harness goal driver feeds the round a `<goal_round>` prompt that must never
+ * reach the chat, so both the goal-round card and the session-sync mirror
+ * announce the round by number instead of echoing that text.
+ */
+function goalRoundLabel(round) {
+  return Number.isSafeInteger(round) && round > 0
+    ? t('🔄 目标自动续跑（第 {round} 轮）', { round })
+    : t('🔄 目标自动续跑');
+}
+
 function mirrorErrorText(error) {
   return [error?.response?.data?.msg, error?.msg, error?.message]
     .filter((value) => typeof value === 'string' && value.trim()).join('; ') || String(error);
@@ -233,51 +260,25 @@ const STEP_STREAM_PANEL_MAX_BYTES = 12_000;
 /** One thinking note is excerpted to this many characters inside its panel. */
 const STEP_STREAM_NOTE_MAX_CHARS = 500;
 
-/** Split one markdown answer into post-sized chunks at paragraph bounds,
- *  budgeted by the encoded rich-text content rather than the source string.
- *  This accounts for both CJK bytes and JSON escape expansion. */
+/** Split independently rendered posts with the shared structure-aware splitter.
+ * Budget the serialized payload, including reopened fences and JSON escapes.
+ * Retry from the original source when lowering the character bound so that
+ * generated fences are never mistaken for source content on a second split. */
 function splitStepPostMarkdown(text, limit = STEP_PUSH_POST_CHUNK_MAX_BYTES) {
   const source = String(text ?? '');
   const encodedBytes = (markdown) => Buffer.byteLength(JSON.stringify({
     zh_cn: { content: [[{ tag: 'md', text: markdown }]] },
   }), 'utf8');
   if (encodedBytes(source) <= limit) return [source];
-  const chunks = [];
-  let remaining = source;
-  while (encodedBytes(remaining) > limit) {
-    let lo = 0;
-    let hi = remaining.length;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (encodedBytes(remaining.slice(0, mid)) <= limit) lo = mid;
-      else hi = mid - 1;
-    }
-    let cut = lo;
-    const preferFrom = Math.floor(cut * 0.6);
-    const softCut = remaining.lastIndexOf('\n\n', cut);
-    if (softCut >= preferFrom) {
-      cut = softCut;
-    } else {
-      const lineCut = remaining.lastIndexOf('\n', cut);
-      if (lineCut >= preferFrom) cut = lineCut;
-    }
-    if (cut <= 0) cut = lo;
-    // JavaScript indexes strings by UTF-16 code unit. Never split between a
-    // high and low surrogate, which would turn one emoji into two replacement
-    // characters across adjacent messages.
-    const before = remaining.charCodeAt(cut - 1);
-    const after = remaining.charCodeAt(cut);
-    if (before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF) {
-      cut -= 1;
-    }
-    if (cut <= 0) {
-      throw new RangeError('Feishu step push post byte limit is too small');
-    }
-    chunks.push(remaining.slice(0, cut));
-    remaining = remaining.slice(cut).trimStart();
+  const overhead = encodedBytes('');
+  let bound = limit - overhead;
+  while (bound > 0) {
+    const chunks = chunkMarkdownText(source, bound);
+    const largest = chunks.reduce((size, chunk) => Math.max(size, encodedBytes(chunk)), 0);
+    if (largest <= limit) return chunks;
+    bound = Math.min(bound - 1, Math.floor(bound * (limit - overhead) / (largest - overhead)));
   }
-  if (remaining) chunks.push(remaining);
-  return chunks;
+  throw new RangeError('Feishu step push post byte limit is too small');
 }
 /** Salient tool-argument fields for the intent summary, in priority order. */
 const STEP_PUSH_INTENT_FIELDS = [
@@ -379,9 +380,10 @@ function isBareMentionMessage(event) {
 /** Canonical workspace/session help advertised by every bridge family. */
 const WORKSPACE_HELP_LINES = [
   '/workspace 工作区序号或绝对路径  切换工作区',
-  '/session Session ID 或当前工作区序号  将当前聊天绑定到指定会话',
+  '/session Session ID、当前工作区序号或标题关键词  将当前聊天绑定到指定会话',
   '/workspacelist  列出工作区绝对路径',
   '/sessionlist 或 /sessions [工作区序号或绝对路径]  列出会话 ID 和标题',
+  '/sessionlist --all  跨工作区汇总会话（每个工作区默认显示 10 个，可用 --limit N 调整）',
   '/sessionlist --limit N  仅列出当前工作区前 N 个会话',
 ];
 
@@ -627,6 +629,10 @@ function ensureStatus(status) {
   status.lastMessageError ??= null;
 }
 
+function isToolJobCompletion(source) {
+  return source?.kind === 'tool-jobs' && source.form === 'notice';
+}
+
 export class FeishuHarnessBridge {
   #client;
   #channel;
@@ -694,6 +700,13 @@ export class FeishuHarnessBridge {
    * session and answers it in the main feed.
    */
   #mentionTopicReply = true;
+  /**
+   * When true (the default), `/new` opens the assistant-center menu after the
+   * receipt, so the fresh session can pick its session, workspace, preset and
+   * model in one place. Turning it off keeps `/new` a plain text receipt, as on
+   * the other channels.
+   */
+  #menuOnNew = true;
   /** When true, streaming turns push tool calls and interim notes as discrete messages. */
   #stepPush = false;
   /** Step push presentation: discrete posts, a CardKit card, or native live CoT. */
@@ -743,6 +756,14 @@ export class FeishuHarnessBridge {
   #sessionSyncIdleTimers = new Map();
   /** Conversation keys with an IM ask in flight (set BEFORE the turn starts). */
   #imTurnKeys = new Set();
+  /** Where each conversation posts: { chatId, replyToMessageId } (last inbound). */
+  #conversationRoutes = new Map();
+  /** Goal rounds currently rendering into a bound conversation, by key. */
+  #goalRounds = new Map();
+  // A goal round's user/message carries `source.kind === 'goal'` but no
+  // `data.turn`; the turn/start right before it does. Keep the latest start
+  // so the round can still be identified without inventing a turn.
+  #goalTurnStarts = new Map();
   #cardDataTimeoutMs;
   #requestTimeoutMs;
   /** When true, approval/question interactions render as Feishu cards (buttons). */
@@ -764,6 +785,7 @@ export class FeishuHarnessBridge {
     botOpenId,
     groupResponseMode = FEISHU_GROUP_RESPONSE_MODES.ALL,
     mentionTopicReply = true,
+    menuOnNew = true,
     stepPush = false,
     stepPushMode = FEISHU_STEP_PUSH_MODES.POST,
     stepCardPanels,
@@ -827,6 +849,7 @@ export class FeishuHarnessBridge {
     this.#botOpenId = nonEmptyString(botOpenId);
     this.#groupResponseMode = normalizeFeishuGroupResponseMode(groupResponseMode);
     this.#mentionTopicReply = mentionTopicReply !== false;
+    this.#menuOnNew = menuOnNew !== false;
     this.#stepPush = stepPush === true;
     this.#stepPushMode = normalizeFeishuStepPushMode(stepPushMode);
     this.#stepCardPanels = normalizeFeishuStepCardPanels(stepCardPanels);
@@ -964,6 +987,10 @@ export class FeishuHarnessBridge {
     this.#mentionTopicReply = value !== false;
   }
 
+  setMenuOnNew(value) {
+    this.#menuOnNew = value !== false;
+  }
+
   setStepPush(value) {
     this.#stepPush = value === true;
   }
@@ -984,22 +1011,22 @@ export class FeishuHarnessBridge {
     return this.#stepPushMode;
   }
 
-  #isAddressed(event) {
-    if (event?.message?.chat_type === 'p2p') return true;
-    return this.#isMentioned(event);
-  }
-
-  /**
-   * Whether this message mentions the bot. Unlike #isAddressed — which answers
-   * "does this chat expect a reply at all" and is therefore always true in a
-   * direct chat — this asks the literal question, so a topic is only opened for
-   * a message the reader actually addressed to the bot.
-   */
+  // Only a literal mention can open a new topic or address another bot.
   #isMentioned(event) {
     const mentions = Array.isArray(event?.message?.mentions) ? event.message.mentions : [];
-    if (!this.#botOpenId) return mentions.length > 0;
+    if (!this.#botOpenId) return false;
     return mentions.some((mention) => mention?.id?.open_id === this.#botOpenId
       || mention?.open_id === this.#botOpenId);
+  }
+
+  #managedRoot(message) {
+    const threadId = nonEmptyString(message.thread_id);
+    if (!threadId) return null;
+    const root = this.#state.topicRootFor?.(threadId);
+    if (!root || !root.chatId || root.chatId !== message.chat_id) return null;
+    const rootId = nonEmptyString(message.root_id);
+    if (rootId && rootId !== root.rootMessageId) return null;
+    return nonEmptyString(root.rootMessageId);
   }
 
   /**
@@ -1013,17 +1040,13 @@ export class FeishuHarnessBridge {
    *   excluded: it is a menu request, not a question.
    * - Everything else stays in the chat's shared session.
    */
-  #resolveKey(event) {
+  #resolveKey(event, managedRoot, mentioned) {
     const messageId = nonEmptyString(event?.message?.message_id);
-    const threadId = nonEmptyString(event?.message?.thread_id);
-    if (threadId) {
-      const root = this.#state?.topicRootFor?.(threadId) ?? null;
-      if (root) return managedTopicKey(conversationScope(event), root.rootMessageId);
-      return conversationKey(event);
-    }
+    if (managedRoot) return managedTopicKey(conversationScope(event), managedRoot);
+    if (nonEmptyString(event.message.thread_id)) return conversationKey(event);
     if (this.#mentionTopicReply
       && messageId
-      && this.#isMentioned(event)
+      && mentioned
       && !isBareMentionMessage(event)) {
       return managedTopicKey(conversationScope(event), messageId);
     }
@@ -1160,6 +1183,24 @@ export class FeishuHarnessBridge {
     }
   }
 
+  /**
+   * Remember where a conversation posts, so a turn opened outside the IM can
+   * render into it later. Called for every accepted inbound message; a host
+   * that already knows a binding can register it the same way.
+   */
+  rememberConversationRoute(key, { chatId, replyToMessageId = null } = {}) {
+    const conversation = nonEmptyString(chatId);
+    if (!nonEmptyString(key) || !conversation) return;
+    this.#conversationRoutes.delete(key);
+    this.#conversationRoutes.set(key, {
+      chatId: conversation,
+      replyToMessageId: nonEmptyString(replyToMessageId),
+    });
+    while (this.#conversationRoutes.size > MAX_CONVERSATION_ROUTES) {
+      this.#conversationRoutes.delete(this.#conversationRoutes.keys().next().value);
+    }
+  }
+
   accept(event) {
     if (!this.#groupHistory || event?.message?.chat_type !== 'group') return this.#accept(event);
     const content = extractInboundMessage({ ...event, message: { ...event.message, mentions: [] } }, this.#client);
@@ -1178,12 +1219,12 @@ export class FeishuHarnessBridge {
     if (this.#signal?.aborted) return Promise.resolve();
     const messageId = nonEmptyString(event?.message?.message_id);
     if (!messageId) return Promise.resolve();
-    const addressed = this.#isAddressed(event);
+    const mentioned = this.#isMentioned(event);
     // Bot messages require a known, explicit group mention even in all-message mode.
     if (isBotSender(event) && (
       event?.message?.chat_type !== 'group'
       || !this.#botOpenId
-      || !addressed
+      || !mentioned
       || senderOpenId(event) === this.#botOpenId
     )) return Promise.resolve();
     if (!this.#accessPolicy && !isAllowedSender(event, this.#allowedSenderOpenIds)) {
@@ -1192,24 +1233,35 @@ export class FeishuHarnessBridge {
       this.#logger.warn?.('[dsh-feishu] ignored a message from a sender outside the legacy allowlist');
       return Promise.resolve();
     }
-    if (event?.message?.chat_type !== 'p2p'
-      && this.#groupResponseMode === FEISHU_GROUP_RESPONSE_MODES.MENTION
-      && !addressed) {
-      return Promise.resolve();
-    }
     if (this.#state.hasSeen(messageId) || this.#acceptedMessageIds.has(messageId)) {
       return Promise.resolve();
     }
 
     let key;
+    let addressed = event.message.chat_type === 'p2p' || mentioned;
     try {
-      key = this.#resolveKey(event);
+      // Admission and routing must agree on the same bot-owned thread. A
+      // thread_id alone never grants an exception to the group mention rule.
+      const managedRoot = this.#managedRoot(event.message);
+      if (!addressed && this.#groupResponseMode === FEISHU_GROUP_RESPONSE_MODES.MENTION) {
+        const sender = senderOpenId(event);
+        if (!this.#mentionTopicReply || !managedRoot || event.message.chat_type !== 'group'
+          || event.sender?.sender_type !== 'user' || !sender || sender === this.#botOpenId) {
+          return Promise.resolve();
+        }
+        addressed = true;
+      }
+      key = this.#resolveKey(event, managedRoot, mentioned);
     } catch {
       this.#status.messagesRejected += 1;
       this.#status.lastRejectedAt = new Date().toISOString();
       return Promise.resolve();
     }
     this.#rememberTopicReply(messageId, key);
+    this.rememberConversationRoute(key, {
+      chatId: event.message.chat_id,
+      replyToMessageId: messageId,
+    });
 
     const commandMessage = extractInboundMessage(event, this.#client);
     const commandText = nonEmptyString(commandMessage.content) ?? '';
@@ -1241,6 +1293,12 @@ export class FeishuHarnessBridge {
     if (!access.allowed) {
       this.#acceptedMessageIds.set(messageId, null);
       return this.#finishAccessDecision(event, messageId, access);
+    }
+    // Learn only from admitted messages. A native thread's first message
+    // has no root_id and is itself a valid reply anchor.
+    if (key.startsWith('group:') && key.includes(':thread:')) {
+      void this.#state.setThreadAnchor?.(key, nonEmptyString(event.message.root_id) ?? messageId)
+        .catch(() => this.#logger.warn?.('[dsh-feishu] failed to save thread reply anchor'));
     }
     // Register a managed-topic root only after access is allowed, so a
     // rejected or ignored question never reserves a candidate slot.
@@ -1320,7 +1378,7 @@ export class FeishuHarnessBridge {
     }
     // Card commands (/m, /help, /status, etc.) bypass the queue so they
     // respond immediately even when a harness task is still streaming.
-    if (CARD_COMMAND.test(commandText)) {
+    if (CARD_COMMAND.test(commandText) || isNewCommand(commandText)) {
       const processing = Promise.resolve()
         .then(() => this.#handle(event, key, { alreadyRecorded: false }))
         .then(() => this.#finishReaction(messageId, processingReaction, 'DONE'))
@@ -1752,6 +1810,22 @@ export class FeishuHarnessBridge {
     const message = extractInboundMessage(event, this.#client);
     let text = message.content;
     let voiceTurnReplyTo = null;
+    // 入站卡片(interactive)在事件里只带卡片标题,正文要靠 raw_card_content
+    // 再读一次——与引用卡片走同一条路径(feishuReplyReference)。把读到的正文
+    // 并回 message.content 后,后续命令识别、访问判定与 #answerWithStream
+    // 都从 content 取文本,与文字消息完全一致。
+    if (message.card) {
+      try {
+        const loaded = await message.card.load({ signal: this.#signal });
+        const cardBody = nonEmptyString(loaded?.content);
+        if (cardBody && cardBody.length > (text?.length ?? 0)) {
+          text = cardBody;
+          message.content = cardBody;
+        }
+      } catch (error) {
+        this.#logger.warn?.('[dsh-feishu-card] 卡片正文读取失败:', error?.message ?? String(error));
+      }
+    }
     // 语音输入(渠道能力):音频消息先转写成文字并写回 message.content——
     // 下方命令识别与 #answerWithStream 都从 content 取文本。转写失败(或返回
     // 空文本)时保持原语义,走"仅支持文字、图片和文件"的明确降级提示。
@@ -1841,7 +1915,7 @@ export class FeishuHarnessBridge {
       await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
       return;
     }
-    if (commandText === '/new') {
+    if (isNewCommand(commandText)) {
       if (this.#queues.has(key) || this.#hasPendingInteraction(key)) {
         await this.#send(
           event.message.chat_id,
@@ -1850,13 +1924,47 @@ export class FeishuHarnessBridge {
         );
         return;
       }
-      await this.#state.clearSession(key);
-      await this.#send(event.message.chat_id, t('已开启全新 Harness 会话。'), { replyTo: event.message.message_id });
-      await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
+      await this.#send(event.message.chat_id, await startNewConversation({
+        state: this.#state, harness: this.#harness, key,
+        title: newCommandTitle(commandText),
+      }), { replyTo: event.message.message_id });
+      if (this.#menuOnNew) {
+        await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
+      }
       return;
     }
     if (commandText === '/status') {
       await this.#showStatusText(key, event.message.chat_id, event.message.message_id);
+      return;
+    }
+    if (isSessionNavCommand(commandText)) {
+      const nav = await runSessionNavTextCommand(commandText, this.#harness, this.#state, key, {
+        signal: this.#signal,
+      });
+      if (nav) {
+        for (const reply of nav.messages ?? [nav.message]) {
+          await this.#send(event.message.chat_id, reply, { replyTo: event.message.message_id });
+        }
+        if (nav.askText) {
+          const followUp = this.#enqueueMessage(
+            {
+              ...event,
+              message: {
+                ...event.message,
+                message_type: 'text',
+                content: JSON.stringify({ text: nav.askText }),
+              },
+            },
+            `${messageId}-ask`,
+            key,
+            null,
+          );
+          followUp.catch((error) => {
+            this.#logger.warn?.(`[dsh-im:feishu] follow-up ask after a nav command failed:`, error?.message ?? error);
+            this.#send(event.message.chat_id, t('切换后的提问发送失败，请重试。'), { replyTo: event.message.message_id }).catch(() => undefined);
+          });
+        }
+      }
       return;
     }
     if (commandText === '/compact') {
@@ -1879,11 +1987,31 @@ export class FeishuHarnessBridge {
       }
       return;
     }
+    if (isResetCommand(rawCommandText)) {
+      const resetCommand = await runResetCommand(rawCommandText, this.#harness, this.#state, key, {
+        signal: this.#signal,
+        hasImages,
+        hasFiles,
+        pendingInteraction: this.#hasPendingInteraction(key),
+        busy: this.#queues.has(key),
+      });
+      if (resetCommand) {
+        await this.#send(event.message.chat_id, resetCommand.message, { replyTo: event.message.message_id });
+      }
+      return;
+    }
     if (SESSION_LIST_PREFIX.test(commandText)) {
       const argument = commandText.replace(/^\/(?:sessionlist|sessions)/i, '').trim();
       const request = parseSessionListArgument(argument);
       if (request.error) {
         await this.#send(event.message.chat_id, request.error, { replyTo: event.message.message_id });
+        return;
+      }
+      if (request.all) {
+        const result = await runWorkspaceCommand(text, this.#harness, key);
+        for (const reply of result.messages ?? [result.message]) {
+          await this.#send(event.message.chat_id, reply, { replyTo: event.message.message_id });
+        }
         return;
       }
       await this.#showSessions(
@@ -1894,8 +2022,12 @@ export class FeishuHarnessBridge {
       );
       return;
     }
-    if (WORKSPACE_LIST_COMMAND.test(commandText)) {
-      await this.#showWorkspaces({ chatId: event.message.chat_id, key, replyTo: event.message.message_id });
+    if (BARE_WORKSPACE_COMMAND.test(commandText)
+      && this.#harness.conversationDirectoryConfig?.()?.enabled === true) return;
+    if (BARE_WORKSPACE_COMMAND.test(commandText) || WORKSPACE_LIST_COMMAND.test(commandText)) {
+      await this.#showWorkspaces({ chatId: event.message.chat_id, key, replyTo: event.message.message_id }, {
+        includeConversationDirectories: /\s+all$/iu.test(commandText),
+      });
       return;
     }
     if (WATCH_COMMAND.test(commandText)) {
@@ -2016,7 +2148,12 @@ export class FeishuHarnessBridge {
       }
       throw error;
     } finally {
-      await this.#cancelPendingInteraction(key);
+      // Synced questions (including DS Bot's ask_user) outlive the turn that
+      // presented them. Only turn-owned questions belong to this cleanup;
+      // their failed-delivery/error paths must still resolve by cancellation.
+      if (this.#pendingInteractions.get(key)?.lifecycle !== 'session-sync') {
+        await this.#cancelPendingInteraction(key);
+      }
       await this.#approvals.closeRoute(key);
       this.#voiceTurns.delete(key);
     }
@@ -2416,7 +2553,9 @@ export class FeishuHarnessBridge {
           ? `preset:select:${option}`
           : action === 'model_pick' && typeof option === 'string'
             ? `model:select:${option}`
-            : action === 'archive_pick' && typeof option === 'string'
+            : action === 'reasoning_pick' && typeof option === 'string'
+              ? `reasoning:select:${option}`
+              : action === 'archive_pick' && typeof option === 'string'
               ? `archive:${option}`
               : action === 'steer_pick' && typeof option === 'string'
                 ? `steer:${option}`
@@ -2425,6 +2564,7 @@ export class FeishuHarnessBridge {
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
     const route = messageId ? this.#cardKeys.get(messageId) : null;
+    const modelPage = route?.modelPage ?? 0;
     if (!route) {
       // A route is also the trusted direct/group scope for the unified policy.
       // Without it, fail closed instead of producing an unauthorised side effect.
@@ -2466,7 +2606,7 @@ export class FeishuHarnessBridge {
     this.#cardKeys.set(messageId, route);
     const newSessionActionId = nonEmptyString(actionValue.newSessionActionId);
     if (resolvedAction === 'new' && (!route.menuContext || !newSessionActionId)) return Promise.resolve();
-    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId };
+    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelPage };
     const source = nonEmptyString(actionValue.source);
     const formText = nonEmptyString(formValue.steer_text);
     const eventId = nonEmptyString(event?.event_id)
@@ -2675,6 +2815,7 @@ export class FeishuHarnessBridge {
     sessionWorkspace = null,
     sessionPage = 0,
     sessionLimit = null,
+    modelPage = 0,
     selections = [],
     actor = null,
     menuContext = null,
@@ -2839,8 +2980,7 @@ export class FeishuHarnessBridge {
         await reply(t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。'));
         return;
       }
-      await this.#state.clearSession(key);
-      await reply(t('已开启全新 Harness 会话。'));
+      await reply(await startNewConversation({ state: this.#state, harness: this.#harness, key }));
       await this.#sendMenuCard(key, chatId, { updateMessageId: messageId, replyTo: messageId });
       return;
     }
@@ -2896,8 +3036,9 @@ export class FeishuHarnessBridge {
       await this.#showPresetCard(key, chatId, { updateMessageId: messageId });
       return;
     }
-    if (action === 'models') {
-      await this.#showModelCard(key, chatId, { updateMessageId: messageId });
+    if (action === 'models' || /^models:\d+$/.test(action)) {
+      const page = action === 'models' ? 0 : Number(action.slice('models:'.length));
+      await this.#showModelCard(key, chatId, { updateMessageId: messageId, page: Math.max(0, page) });
       return;
     }
     if (action === 'status') {
@@ -2928,7 +3069,12 @@ export class FeishuHarnessBridge {
     }
     if (action.startsWith('model:select:')) {
       const modelId = action.slice('model:select:'.length);
-      await this.#handleModelSelect(key, chatId, modelId, { updateMessageId: messageId });
+      await this.#handleModelSelect(key, chatId, modelId, { updateMessageId: messageId, page: modelPage });
+      return;
+    }
+    if (action.startsWith('reasoning:select:')) {
+      const effort = action.slice('reasoning:select:'.length);
+      await this.#handleReasoningSelect(key, chatId, effort, { updateMessageId: messageId, page: modelPage });
       return;
     }
     if (action.startsWith('use:')) {
@@ -3014,8 +3160,9 @@ export class FeishuHarnessBridge {
       await this.#send(chatId, message, { replyTo: messageId });
       return;
     }
+    let receipt;
     try {
-      await this.#state.clearSession(key);
+      receipt = await startNewConversation({ state: this.#state, harness: this.#harness, key });
     } catch (error) {
       // A persistence error can still leave the in-memory binding cleared.
       await finish('failed', safeErrorText(error));
@@ -3023,7 +3170,7 @@ export class FeishuHarnessBridge {
     }
     await finish('success');
     // A receipt delivery failure must not turn a completed reset into a retry.
-    await this.#send(chatId, t('已开启全新 Harness 会话。'), { replyTo: messageId })
+    await this.#send(chatId, receipt, { replyTo: messageId })
       .catch((error) => this.#logger.warn?.('[dsh-feishu] new session receipt failed:', error?.message));
   }
 
@@ -3156,7 +3303,7 @@ export class FeishuHarnessBridge {
       });
       await this.#sendCard(
         chatId,
-        sessionListCard(workspace, sessions, safePage, sessions.length, watchedSet),
+        sessionListCard(workspace, sessions, safePage, sessions.length, watchedSet, boundSessionIdFor(this.#state, key)),
         {
           key,
           updateMessageId,
@@ -3176,11 +3323,11 @@ export class FeishuHarnessBridge {
     }
   }
 
-  async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null } = {}) {
+  async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null, includeConversationDirectories = false } = {}) {
     try {
       const { current, paths, titles } = await workspacePathSnapshot(
         this.#harness,
-        { signal: this.#cardDataSignal(), includeTitles: true },
+        { signal: this.#cardDataSignal(), includeTitles: true, includeConversationDirectories },
       );
       this.#rememberMenu(key, { kind: 'workspaces', paths });
       await this.#sendCard(
@@ -3238,6 +3385,9 @@ export class FeishuHarnessBridge {
         : null,
       sessionPage: Number.isSafeInteger(options.sessionPage) && options.sessionPage >= 0
         ? options.sessionPage
+        : 0,
+      modelPage: Number.isSafeInteger(options.modelPage) && options.modelPage >= 0
+        ? options.modelPage
         : 0,
       sessionLimit: Number.isSafeInteger(options.sessionLimit) && options.sessionLimit > 0
         ? options.sessionLimit
@@ -3329,7 +3479,7 @@ export class FeishuHarnessBridge {
           data: {
             msg_type: 'interactive',
             content,
-            ...(this.#replyInThreadFor(replyTo) ? { reply_in_thread: true } : {}),
+            ...((options.replyInThread ?? this.#replyInThreadFor(replyTo)) ? { reply_in_thread: true } : {}),
           },
         }));
         if (response?.code && response.code !== 0) {
@@ -3341,7 +3491,9 @@ export class FeishuHarnessBridge {
           this.#rememberCardRoute(repliedMessageId, chatId, options);
           return repliedMessageId;
         }
+        if (options.strictRoute) throw new Error('Feishu card reply returned no message_id');
       } catch (error) {
+        if (options.strictRoute) throw error;
         this.#logger.warn?.('[dsh-feishu] threaded card reply failed; sending a plain card:', error?.message ?? String(error));
         // The topic never opened; a managed root candidate must not linger.
         this.#forgetTopicRoot(replyTo);
@@ -3355,6 +3507,7 @@ export class FeishuHarnessBridge {
       throw new Error(`Feishu card send failed: ${response.msg || response.code}`);
     }
     const messageId = nonEmptyString(response?.data?.message_id);
+    if (options.strictRoute && !messageId) throw new Error('Feishu card send returned no message_id');
     this.#rememberCardRoute(messageId, chatId, options);
     return messageId;
   }
@@ -3519,7 +3672,7 @@ export class FeishuHarnessBridge {
   /**
    * Fetch the model catalog and show the model selection card.
    */
-  async #showModelCard(key, chatId, { updateMessageId = null } = {}) {
+  async #showModelCard(key, chatId, { updateMessageId = null, page = 0 } = {}) {
     try {
       const signal = this.#cardDataSignal();
       await this.#harness.ensureRunning({ signal });
@@ -3535,7 +3688,7 @@ export class FeishuHarnessBridge {
       if (!catalog) {
         catalog = await this.#harness.listModels({ signal });
       }
-      await this.#sendCard(chatId, modelCard(catalog), { key, updateMessageId });
+      await this.#sendCard(chatId, modelCard(catalog, { page }), { key, updateMessageId, modelPage: page });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'model card', replyTo: updateMessageId });
     }
@@ -3779,7 +3932,29 @@ export class FeishuHarnessBridge {
    * catalog validation, busy checks, pending-interaction checks and the
    * session binding lock stay in one place.
    */
-  async #handleModelSelect(key, chatId, modelId, { updateMessageId = null, replyTo = null } = {}) {
+  async #handleReasoningSelect(key, chatId, effort, { updateMessageId = null, replyTo = null, page = 0 } = {}) {
+    try {
+      const command = effort === REASONING_DEFAULT_SENTINEL ? '/reasoning --default' : `/reasoning ${effort}`;
+      const result = await runModelCommand(command, this.#harness, this.#state, key, {
+        signal: this.#signal,
+        pendingInteraction: this.#hasPendingInteraction(key),
+        control: { owner: this, key },
+      });
+      for (const reply of result?.messages ?? [result?.message]) {
+        if (reply) await this.#send(chatId, reply, { replyTo });
+      }
+    } catch (error) {
+      await this.#sendFailure(chatId, error, { logLabel: 'reasoning selection', replyTo: updateMessageId });
+      return;
+    }
+    try {
+      await this.#showModelCard(key, chatId, { updateMessageId, page });
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] model card refresh failed after reasoning select:', error.message);
+    }
+  }
+
+  async #handleModelSelect(key, chatId, modelId, { updateMessageId = null, replyTo = null, page = 0 } = {}) {
     try {
       const result = await runModelCommand(
         `/model ${modelId}`, this.#harness, this.#state, key, {
@@ -3796,9 +3971,9 @@ export class FeishuHarnessBridge {
       return;
     }
     try {
-      await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
+      await this.#showModelCard(key, chatId, { updateMessageId, page });
     } catch (error) {
-      this.#logger.warn?.('[dsh-feishu] menu refresh failed after model select:', error.message);
+      this.#logger.warn?.('[dsh-feishu] model card refresh failed after model select:', error.message);
     }
   }
 
@@ -3826,9 +4001,10 @@ export class FeishuHarnessBridge {
       try {
         await this.#channel.stream(chatId, {
           markdown: async (controller) => {
-            await controller.setContent(markdownText);
+            await controller.setContent(markdownText, { final: true });
           },
         }, {
+          ...(this.#signal ? { signal: this.#signal } : {}),
           ...(replyToMessageId ? { replyTo: replyToMessageId } : {}),
           ...(this.#replyInThreadFor(replyToMessageId) ? {
             replyInThread: true,
@@ -3841,7 +4017,7 @@ export class FeishuHarnessBridge {
         });
         return true;
       } catch (error) {
-        if (error?.deliveryOutcome === 'unknown') throw error;
+        if (this.#signal?.aborted || error?.deliveryOutcome === 'unknown') throw error;
         this.#logger.warn?.(
           '[dsh-feishu] deferred stream delivery failed; falling back to text:',
           error.message,
@@ -4343,6 +4519,8 @@ export class FeishuHarnessBridge {
     const key = this.#mirrorKey(sessionId, turn);
     let mirror = this.#sessionSyncTurns.get(key);
     if (!mirror) {
+      const started = this.#goalTurnStarts.get(sessionId);
+      if (started?.turn === turn && started.background) return;
       if (!['turn/start', 'user/message', 'assistant/message', 'tool/call'].includes(type)) return;
       const targets = await this.#sessionSyncTargetsFor(sessionId);
       const target = (Array.isArray(targets) ? targets : []).find((item) => item.botId === this.#botId);
@@ -4368,7 +4546,13 @@ export class FeishuHarnessBridge {
     this.#scheduleMirrorCheck(key, () => this.#checkMirror(mirror));
     const openId = mirror.target.openId;
     if (type === 'user/message' && event.surfaceOp === 'append') {
-      const text = textFromHarnessContent(event.data?.content);
+      const source = event.data?.source;
+      if (isToolJobCompletion(source) || source?.kind === 'runtime-context' || source?.form === 'snapshot') return;
+      // Goal rounds carry a `<goal_round>` driver prompt: announce the round
+      // instead of echoing that machine text into the chat.
+      const text = source?.kind === 'goal'
+        ? goalRoundLabel(source.round)
+        : textFromHarnessContent(event.data?.content);
       if (text.trim()) {
         const excerpt = text.length > 400 ? `${text.slice(0, 399)}…` : text;
         await this.#appendStepCardUpdate(key, openId, null,
@@ -4384,7 +4568,7 @@ export class FeishuHarnessBridge {
         arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
       }), { billable: false });
     } else if (type === 'assistant/message' && event.surfaceOp === 'append' && event.data?.interrupted !== true) {
-      const text = textFromHarnessContent(event.data?.message?.content);
+      const text = guardAssistantText(textFromHarnessContent(event.data?.message?.content));
       if (text.trim()) {
         mirror.assistant.setCanonical(event.data?.step, text);
         mirror.pendingStep = text;
@@ -4393,6 +4577,313 @@ export class FeishuHarnessBridge {
     } else if (type === 'turn/end') {
       const reason = typeof event.data?.reason === 'string' ? event.data.reason : event.data?.reason?.kind;
       await this.#finishSessionSyncMirror(mirror, mirror.assistant.text, reason);
+    }
+  }
+
+  // ── Goal rounds opened outside the IM ───────────────────────────────────
+
+  /** Any conversation route bound to this session (the goal-round target). */
+  #hasConversationFor(sessionId) {
+    for (const key of this.#conversationRoutes.keys()) {
+      if (this.#state.sessionFor?.(key) === sessionId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A goal round is injected by the Harness goal driver: no inbound message
+   * opened it, so the step-card ladder of #answerWithStepPush never runs and
+   * a conversation bound to that session stays silent for the whole round.
+   * Announce the round and stream its tools/answer into the same live card
+   * the IM turns use, so a long auto-run still shows progress and delivers
+   * each round's result.
+   *
+   * Ownership is decided from the event itself, never from `#imTurnKeys`: the
+   * goal driver opens the next round in the same tick as `turn/end`, while the
+   * previous IM ask is still sealing its card, so an `#isImTurn` snapshot taken
+   * then is stale and used to drop the whole round.
+   */
+  async #feedGoalRoundTurn(sessionId, event) {
+    if (this.#signal?.aborted) return;
+    const type = event.type;
+    const started = this.#goalTurnStarts.get(sessionId);
+    if (type === 'turn/start') {
+      const turn = event.data?.turn;
+      if (Number.isSafeInteger(turn) && (!started || event.seq > started.seq)) {
+        this.#goalTurnStarts.set(sessionId, { turn, seq: event.seq, hasInput: false });
+      }
+      return;
+    }
+    if (type === 'step/start') {
+      if (started?.turn === event.data?.turn && event.seq > (started.stepSeq ?? started.seq)) {
+        started.step = event.data?.step;
+        started.stepSeq = event.seq;
+      }
+      return;
+    }
+    if (type === 'user/message') {
+      const source = event.data?.source;
+      const backgroundNotice = isToolJobCompletion(source);
+      const turn = this.#goalRoundTurn(sessionId, event);
+      const matchingStart = started && started.turn === turn && event.seq > started.seq;
+      if (backgroundNotice) {
+        // Harness uses the same notice for wakeups and injections. Only the
+        // first substantive input of the first step can open a delivery.
+        if (event.surfaceOp !== 'append' || !matchingStart || started.ended
+          || started.step !== 1 || started.hasInput) return;
+        started.hasInput = true;
+        started.background = true;
+      } else {
+        // Runtime snapshots are context, not a human taking over the card.
+        if (source?.kind === 'runtime-context' || source?.form === 'snapshot') return;
+        if (matchingStart) started.hasInput = true;
+        if (source?.kind !== 'goal') {
+          this.#releaseGoalRounds(sessionId);
+          return;
+        }
+      }
+      if (!Number.isSafeInteger(turn) || this.#goalRoundsFor(sessionId, turn).length > 0) return;
+      await this.#openGoalRounds(sessionId, turn, source.round, { background: backgroundNotice });
+      return;
+    }
+    if (type !== 'tool/call' && type !== 'assistant/message' && type !== 'turn/end') return;
+    if (started && (!Number.isSafeInteger(event.data?.turn) || event.data.turn === started.turn)
+      && event.seq > started.seq) {
+      started.hasInput = true;
+      if (type === 'turn/end') started.ended = true;
+    }
+    const turn = event.data?.turn;
+    if (!Number.isSafeInteger(turn)) {
+      // Older Harness payloads carry no turn on these events.
+      for (const round of this.#goalRoundsFor(sessionId)) {
+        await this.#applyGoalRoundEvent(round, sessionId, event);
+      }
+      return;
+    }
+    const rounds = this.#goalRoundsFor(sessionId, turn);
+    if (!rounds.length) {
+      // A turn that is not a registered round means a human took over: hand
+      // the still-open rounds over so that ask keeps rendering its card.
+      this.#releaseGoalRounds(sessionId, turn);
+      return;
+    }
+    for (const round of rounds) await this.#applyGoalRoundEvent(round, sessionId, event);
+  }
+
+  /** Stream one round event into the round's card. */
+  async #applyGoalRoundEvent(round, sessionId, event) {
+    if (round.finished || event.seq <= round.lastSeq
+      || (round.background && event.data?.turn !== round.turn)) return;
+    if (this.#state.sessionFor?.(round.key) !== sessionId) {
+      // The conversation was rebound to another session: this session's later
+      // output must not land in the card the user now sees there.
+      await this.#sealGoalRound(round, round.background ? 'rebound' : 'completed');
+      return;
+    }
+    round.lastSeq = event.seq;
+    const type = event.type;
+    if (round.background && type !== 'turn/end') {
+      if (event.data?.interrupted !== true && (type !== 'assistant/message' || event.surfaceOp === 'append')) {
+        accumulateFinalAssistantText(round.assistant, event);
+      }
+      return;
+    }
+    if (type === 'tool/call') {
+      if (round.pendingStep) {
+        this.#morphStepCardAnswerToNote(round.key, round.pendingStep);
+        round.pendingStep = null;
+      }
+      await this.#appendStepCardUpdate(round.key, round.chatId, round.replyToMessageId,
+        this.#stepCardToolBlock({
+          name: event.data?.name ?? '',
+          arguments: typeof event.data?.arguments === 'string' ? event.data.arguments : '',
+        }), { billable: false });
+      return;
+    }
+    if (type === 'assistant/message'
+      && event.surfaceOp === 'append'
+      && event.data?.interrupted !== true) {
+      const text = guardAssistantText(textFromHarnessContent(event.data?.message?.content));
+      if (!text.trim()) return;
+      round.assistant.setCanonical(event.data?.step, text);
+      round.pendingStep = text;
+      this.#streamStepCardAnswer(round.key, round.chatId, round.replyToMessageId, text);
+      return;
+    }
+    if (type === 'turn/end') {
+      const reason = typeof event.data?.reason === 'string' ? event.data.reason : event.data?.reason?.kind;
+      await this.#sealGoalRound(round, reason);
+    }
+  }
+
+  /**
+   * Drop round bookkeeping without touching the cards, so an ask that is about
+   * to render into the same conversation keeps its own card.
+   */
+  #releaseGoalRounds(sessionId, beforeTurn = null) {
+    for (const round of this.#goalRoundsFor(sessionId)) {
+      if (beforeTurn !== null && round.turn >= beforeTurn) continue;
+      round.finished = true;
+      this.#goalRounds.delete(round.key);
+    }
+  }
+
+  /**
+   * The turn a goal round belongs to. Harness `user/message` events injected by
+   * the goal driver omit `data.turn`, so fall back to the turn/start that
+   * opened the turn immediately before it.
+   */
+  #goalRoundTurn(sessionId, event) {
+    const declared = event.data?.turn;
+    if (Number.isSafeInteger(declared)) return declared;
+    const started = this.#goalTurnStarts.get(sessionId);
+    if (!started || !validEventSeq(started.seq) || started.seq >= event.seq) return undefined;
+    return started.turn;
+  }
+
+  #goalRoundsFor(sessionId, turn = null) {
+    const rounds = [];
+    for (const round of this.#goalRounds.values()) {
+      if (round.sessionId !== sessionId) continue;
+      if (turn !== null && round.turn !== turn) continue;
+      rounds.push(round);
+    }
+    return rounds;
+  }
+
+  async #openGoalRounds(sessionId, turn, roundNumber, { background = false } = {}) {
+    const mirror = background ? this.#sessionSyncTurns.get(this.#mirrorKey(sessionId, turn)) : null;
+    const syncedOpenIds = background
+      ? new Set(mirror?.target?.openId ? [mirror.target.openId] : [])
+      : await this.#sessionSyncOpenIds(sessionId);
+    for (const [key, route] of this.#conversationRoutes) {
+      // Only this session's own conversations take part. A key bound to some
+      // other session is not "rebound" from here — it is another session's
+      // card, and its round keeps running until that session says otherwise.
+      if (this.#state.sessionFor?.(key) !== sessionId) continue;
+      const existing = this.#goalRounds.get(key);
+      if (existing && existing.turn !== turn) {
+        // The previous round never reported turn/end (dropped event, crashed
+        // Host): it cannot be updated any more, so close it instead of
+        // letting it block this round.
+        await this.#sealGoalRound(existing, existing.background ? 'superseded' : 'completed');
+      }
+      if (this.#isSyncedDmKey(key, syncedOpenIds)) continue;
+      if (this.#goalRounds.has(key)) continue;
+      if (background) {
+        this.#goalRounds.set(key, {
+          key, sessionId, turn, background, lastSeq: -1,
+          assistant: new AssistantTextAccumulator(),
+        });
+        continue;
+      }
+      // The previous IM turn's ask may still be sealing its card: the goal
+      // driver starts the next round in the same tick as turn/end. Let the
+      // ask finish with its card instead of replacing it mid-delivery.
+      for (let waited = 0; waited < 60
+        && !this.#signal?.aborted
+        && this.#state.sessionFor?.(key) === sessionId
+        && (this.#imTurnKeys.has(key) || this.#stepCards.has(key)); waited += 1) {
+        await this.#stepPushClock.delay(50);
+      }
+      // Waiting can outlive the binding or connection. Never seal the new
+      // session's card or publish the old session's round into its chat.
+      if (this.#signal?.aborted || this.#state.sessionFor?.(key) !== sessionId) continue;
+      // A card left open by an abnormal exit is sealed before the new round
+      // reuses the conversation's card slot.
+      if (this.#stepCards.has(key)) await this.#finishStepCard(key);
+      if (this.#signal?.aborted || this.#state.sessionFor?.(key) !== sessionId) continue;
+      this.#goalRounds.set(key, {
+        key,
+        sessionId,
+        turn,
+        chatId: route.chatId,
+        replyToMessageId: route.replyToMessageId,
+        assistant: new AssistantTextAccumulator(),
+        pendingStep: null,
+        lastSeq: -1,
+        finished: false,
+      });
+      await this.#appendStepCardUpdate(key, route.chatId, route.replyToMessageId,
+        { kind: 'message', text: goalRoundLabel(roundNumber) }, { billable: false });
+    }
+  }
+
+  /**
+   * Peers whose synced DM already mirrors this session with this bot. The
+   * mirror owns exactly that direct chat, not every conversation bound to the
+   * session, so a group topic keeps rendering alongside it.
+   */
+  async #sessionSyncOpenIds(sessionId) {
+    if (!this.#sessionSyncTargetsFor) return new Set();
+    try {
+      const targets = await this.#sessionSyncTargetsFor(sessionId);
+      const openIds = new Set();
+      for (const target of Array.isArray(targets) ? targets : []) {
+        if (target?.botId === this.#botId && nonEmptyString(target?.openId)) openIds.add(target.openId);
+      }
+      return openIds;
+    } catch {
+      return new Set();
+    }
+  }
+
+  /** The plain peer DM key the session-sync mirror delivers into. */
+  #isSyncedDmKey(key, openIds) {
+    if (!(openIds instanceof Set) || openIds.size === 0) return false;
+    if (!key.startsWith('p2p:')) return false;
+    const peer = key.slice(4);
+    // Managed topics inside a DM are separate surfaces the mirror does not
+    // reach: only the plain direct chat is duplicated by it.
+    return !peer.includes(':') && openIds.has(peer);
+  }
+
+  async #sealGoalRound(round, reason = 'completed') {
+    if (round.finished) return;
+    round.finished = true;
+    this.#goalRounds.delete(round.key);
+    if (round.background) {
+      if (reason === 'completed') await this.#deliverToolJobResult(round);
+      return;
+    }
+    const sealed = await this.#finishStepCard(round.key, {
+      stopped: reason === 'stopped' || reason === 'aborted' || reason === 'cancelled',
+      answerText: round.assistant.text,
+    });
+    // Unlike an IM turn, a continuation round has no second delivery path:
+    // when the card cannot be sealed (broken render, lost message) the result
+    // would vanish, so post it as a plain reply instead.
+    if (sealed?.ok) return;
+    const answer = stripLocalImageMarkdown(String(round.assistant.text ?? '')).trim();
+    if (!answer) return;
+    this.#logger.warn?.(
+      '[dsh-feishu] goal round card seal failed; replying with the result:',
+      mirrorErrorText(sealed?.error),
+    );
+    await this.#send(round.chatId, answer, { replyTo: round.replyToMessageId }).catch(() => undefined);
+  }
+
+  async #deliverToolJobResult(round) {
+    const text = round.assistant.text.trim();
+    const route = this.#conversationRoutes.get(round.key);
+    const thread = isTopicKey(round.key);
+    if (!text || !route || (thread && !route.replyToMessageId)) return;
+    const card = { blocks: [], answerStart: null };
+    this.#writeStepCardAnswer(card, text);
+    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, this.#stepCardPanels);
+    for (const blocks of chunks) {
+      if (this.#signal?.aborted || this.#state.sessionFor?.(round.key) !== round.sessionId
+        || this.#conversationRoutes.get(round.key) !== route) return;
+      try {
+        await this.#sendCard(route.chatId, stepStreamCard(blocks, {
+          status: 'completed', stepCardPanels: this.#stepCardPanels,
+        }), { replyTo: route.replyToMessageId, strictRoute: true, replyInThread: thread });
+      } catch (error) {
+        // An ambiguous acknowledgement never triggers a resend or a reply
+        // to the parent chat. The provider may already have accepted it.
+        this.#logger.warn?.('[dsh-feishu] background job result delivery failed:', mirrorErrorText(error));
+        return;
+      }
     }
   }
 
@@ -4409,10 +4900,15 @@ export class FeishuHarnessBridge {
     // card, tool/call and assistant/message feed it, turn/end seals it);
     // IM-opened turns are skipped — they already own their card via the ask
     // callbacks. turn/end ALSO continues below for watch completions.
+    const imOwned = this.#isImTurn(sessionId);
     if (this.#sessionSyncTargetsFor) {
-      const imOwned = this.#isImTurn(sessionId);
       void this.#queueEventTask(sessionId, () => this.#feedSessionSyncTurn(sessionId, event, imOwned));
-      if (event.type !== 'turn/end') return;
+    }
+    // Goal auto-continuation: a round opened by the Harness goal driver has
+    // no inbound message behind it, so it renders into the bound conversation
+    // through this bridge instead of an ask callback. Same event ladder.
+    if (this.#goalRounds.size > 0 || this.#hasConversationFor(sessionId)) {
+      void this.#queueEventTask(sessionId, () => this.#feedGoalRoundTurn(sessionId, event));
     }
     if (event.type !== 'turn/end') return;
     // Record before consulting state: /watch may still be resolving its target
@@ -4583,6 +5079,18 @@ export class FeishuHarnessBridge {
       presentation,
       providerMessageIds,
     });
+  }
+
+  async #sendAnswerMarkdown(chatId, answer, { deliveryId, presentation, replyTo }) {
+    const providerMessageIds = [];
+    // 最终答案保留 Markdown；复用富文本投递的限流重试、话题路由与纯文本兜底。
+    for (const chunk of splitStepPostMarkdown(answer)) {
+      this.#signal?.throwIfAborted();
+      const result = await this.#sendStepPost(chatId, replyTo, [[{ tag: 'md', text: chunk }]], chunk);
+      if (!result.ok) throw result.error ?? new Error('Feishu final answer delivery failed');
+      if (result.messageId) providerMessageIds.push(result.messageId);
+    }
+    return createDeliveryReceipt({ deliveryId, presentation, providerMessageIds });
   }
 
   // 语音回复(渠道能力):同回合转写过语音消息的会话,在完整答案投递后追加
@@ -4874,12 +5382,17 @@ export class FeishuHarnessBridge {
 
   /** Replace the draft interval with `text` chunked into splitter-safe blocks. */
   #writeStepCardAnswer(card, text) {
+    // Feishu rejects the whole card update when a Markdown image points at a
+    // local file (`![x](/tmp/x.png)` -> 230099 / 200570), which freezes the
+    // card mid-turn. Images the reader must see are uploaded separately; the
+    // text keeps their caption instead.
+    const safeText = stripLocalImageMarkdown(text);
     // JSON can expand one UTF-16 unit to six bytes (for example a control
     // character). Leave room for the element wrapper, and let the existing
     // Markdown splitter reopen fences in each independently rendered block.
-    const chunks = Buffer.byteLength(JSON.stringify(text), 'utf8') + 128 <= STEP_STREAM_ANSWER_CHUNK_MAX_BYTES
-      ? [text]
-      : chunkMarkdownText(text, Math.floor((STEP_STREAM_ANSWER_CHUNK_MAX_BYTES - 128) / 6));
+    const chunks = Buffer.byteLength(JSON.stringify(safeText), 'utf8') + 128 <= STEP_STREAM_ANSWER_CHUNK_MAX_BYTES
+      ? [safeText]
+      : chunkMarkdownText(safeText, Math.floor((STEP_STREAM_ANSWER_CHUNK_MAX_BYTES - 128) / 6));
     const blocks = chunks
       .map((chunk) => ({ kind: 'message', text: chunk }));
     if (card.answerStart !== null) {
@@ -5034,7 +5547,14 @@ export class FeishuHarnessBridge {
     try {
       await card.renderChain?.catch?.(() => {});
     } catch { /* the seal below decides what the user sees */ }
-    if (card.broken) return { ok: false, error: card.lastError };
+    if (card.broken) {
+      // The card froze on an earlier failed render; callers must fall back.
+      this.#logger.warn?.(
+        '[dsh-feishu] step streaming card is broken; the seal was skipped:',
+        mirrorErrorText(card.lastError),
+      );
+      return { ok: false, error: card.lastError };
+    }
     const status = stopped ? 'stopped' : 'completed';
     const body = typeof answerText === 'string' ? answerText : '';
     // Whether the answer was already visible from a streamed draft render —
@@ -5378,10 +5898,17 @@ export class FeishuHarnessBridge {
 
   async #preparePrompt(event, key, message) {
     const snapshot = this.#acceptedMessageIds.get(event.message.message_id);
+    const originalFiles = Array.isArray(message.files) ? [...message.files] : [];
+    const originalImages = Array.isArray(message.images) ? [...message.images] : [];
     const build = async (input) => {
       const rich = hasInboundImages(input) || hasReplyReference(input);
       const original = rich
-        ? await promptContentForInboundMessage(input, { signal: this.#signal, deferImages: true })
+        ? await promptContentForInboundMessage(input, {
+          signal: this.#signal,
+          deferImages: true,
+          originalFiles,
+          originalImages,
+        })
         : input.content;
       const enhanced = enhanceContextContent(original, snapshot, () => ({
         channel: 'feishu',
@@ -5403,7 +5930,12 @@ export class FeishuHarnessBridge {
       && (nonEmptyString(message.content) || hasInboundImages(message) || hasInboundFiles(message));
     if (!topicAnchor) return build(message);
 
-    const withoutAnchor = { ...message };
+    // Keep the temporary topic-root copy connected to the final request's
+    // attachment array. Reply resolution may append lazy files to it.
+    const withoutAnchor = {
+      ...message,
+      files: Array.isArray(message.files) ? message.files : (message.files = []),
+    };
     delete withoutAnchor.replyTo;
     const base = await build(withoutAnchor);
     let preparedSessionId;
@@ -5419,6 +5951,7 @@ export class FeishuHarnessBridge {
         }
         const prepared = await build({
           ...message,
+          files: message.files,
           replyTo: {
             ...message.replyTo,
             load: async (options) => {
@@ -5488,11 +6021,16 @@ export class FeishuHarnessBridge {
     // post 模式维持逐条直推。先预建卡片状态，纯问答回合也能在收尾时开卡。
     // 飞书原生思考过程按 chat_id 创建，不会落进话题（#244）；话题内的回合改用
     // 实时过程卡（以 reply_in_thread 回复留在话题内），避免过程出现在话题外。
+    // 只发最终回答的回合（三项内容全关）不能留下任何过程呈现：原生思考过程、
+    // 实时过程卡与"思考中"心跳都是过程内容，答案出现即是唯一消息。
+    const replyContent = normalizeReplyContent(this.#harness.currentReplyContent?.());
+    const answerOnly = !replyContent.narration && !replyContent.tools && !replyContent.thinking;
     const liveCotInTopic = this.#stepPushMode === FEISHU_STEP_PUSH_MODES.LIVE_COT
       && this.#replyInThreadFor(messageId);
-    const streamingCard = this.#stepPushMode === FEISHU_STEP_PUSH_MODES.STREAMING_CARD
-      || liveCotInTopic;
-    const liveCot = this.#stepPushMode === FEISHU_STEP_PUSH_MODES.LIVE_COT
+    const streamingCard = !answerOnly
+      && (this.#stepPushMode === FEISHU_STEP_PUSH_MODES.STREAMING_CARD || liveCotInTopic);
+    const liveCot = !answerOnly
+      && this.#stepPushMode === FEISHU_STEP_PUSH_MODES.LIVE_COT
       && !liveCotInTopic
       && typeof this.#channel?.createCot === 'function'
       && typeof this.#channel?.writeCotEvents === 'function';
@@ -5520,14 +6058,18 @@ export class FeishuHarnessBridge {
 
     // 上下文注入动作在详细级别下也体现为一条步骤（注入细节可忽略）。
     // 不计入工具/助手消息的熔断计数（规格口径：熔断只管「工具 + 助手」）。
-    if (contextEnhanced || content) {
+    // 只发最终回答的回合连这条过程提示也不发。
+    if (!answerOnly && (contextEnhanced || content)) {
       if (streamingCard) {
         await this.#appendStepCardUpdate(
           key, chatId, messageId,
           { kind: 'message', text: t('📎 已注入会话上下文') },
           { billable: false },
         );
-      } else {
+      } else if (!liveCot) {
+        // 实时直播模式下过程由飞书原生思考面板承载,而该面板要等本轮第一个
+        // 进度事件才创建,此刻还没有可写入的容器;单独发一条 post 会落在
+        // 直播面板之外,用户看到孤零零一句「已注入会话上下文」。
         await this.#sendStepMessage(
           chatId, key,
           [[{ tag: 'text', text: t('📎 已注入会话上下文') }]],
@@ -5542,6 +6084,7 @@ export class FeishuHarnessBridge {
     // 证明它是过程说明时才 flush 为 💬 消息。turn 结束时缓冲内剩余的即最终步
     // ——不直推，改为最终答案的富文本 post 内容，避免同一句话重复出现。
     let pendingStep = null;
+    const liveFinalAnswer = liveCot ? new AssistantTextAccumulator() : null;
     const flushPendingStep = async () => {
       if (!pendingStep) return;
       const note = pendingStep;
@@ -5558,12 +6101,13 @@ export class FeishuHarnessBridge {
         messageId,
       );
     };
-    const watchdog = streamingCard || liveCot
+    const watchdog = streamingCard || liveCot || answerOnly
       ? null
       : this.#startThinkingStatusWatchdog(key, chatId, messageId);
     let completed;
     try {
       completed = await askInWorkspaceSession({
+        onNotice: (notice) => this.#send(chatId, notice, { replyTo: messageId }),
       deferredDelivery: () => ({ coordinator: this.#deferred, chatId, replyToMessageId: messageId }),
       harness: this.#harness,
       state: this.#state,
@@ -5579,6 +6123,7 @@ export class FeishuHarnessBridge {
       askOptions: {
         ...baseAskOptions,
         progressMode: liveCot ? 'live' : 'all',
+        ...(liveCot ? { finalAnswerOnly: true } : {}),
         // 提问/审批卡弹出前先定格当前过程卡，答案随之流到交互消息之后
         // 的新卡上（与主流式路径的 rotate 语义一致）。
         ...(streamingCard ? {
@@ -5593,9 +6138,9 @@ export class FeishuHarnessBridge {
           if (liveCot) {
             await cot.handle(update);
             if (update.type === 'assistant-message') {
-              pendingStep = update;
+              liveFinalAnswer.setCanonical(update.step, update.text);
             } else if (update.type === 'tool') {
-              pendingStep = null;
+              liveFinalAnswer.clear();
             }
             return;
           }
@@ -5653,7 +6198,7 @@ export class FeishuHarnessBridge {
     }
     markAskComplete(completed.sessionId);
     await cot?.finish();
-    const finalStepText = pendingStep ? pendingStep.text : null;
+    const finalStepText = liveCot ? liveFinalAnswer.text : pendingStep?.text;
     pendingStep = null;
     const finalText = (typeof finalStepText === 'string' && finalStepText.trim())
       ? finalStepText
@@ -5814,6 +6359,7 @@ export class FeishuHarnessBridge {
     const { content, contextEnhanced } = prompt;
     if (!this.#channel?.stream) {
       const { sessionId, answer, artifacts = [] } = await askInWorkspaceSession({
+        onNotice: (notice) => this.#send(chatId, notice, { replyTo: messageId }),
         deferredDelivery: () => ({ coordinator: this.#deferred, chatId, replyToMessageId: messageId }),
         harness: this.#harness,
         state: this.#state,
@@ -5832,7 +6378,7 @@ export class FeishuHarnessBridge {
       let textReceipt;
       let textSendError = null;
       try {
-        textReceipt = await this.#sendAnswerText(
+        textReceipt = await this.#sendAnswerMarkdown(
           chatId,
           answerTextForDelivery(answer, artifacts),
           {
@@ -5864,6 +6410,7 @@ export class FeishuHarnessBridge {
     }
 
     let promptStarted = false;
+    let progressCardUnavailable = false;
     let completedAnswer = '';
     let completedArtifacts = [];
     let stream;
@@ -5890,13 +6437,23 @@ export class FeishuHarnessBridge {
               }
             },
             onUpdate: async (update) => {
-              await controller.setContent(this.#progressText(update), {
-                transient: update.type !== 'text',
-              });
-              this.#status.streamUpdates = (this.#status.streamUpdates ?? 0) + 1;
+              if (progressCardUnavailable) return;
+              try {
+                await controller.setContent(this.#progressText(update), {
+                  transient: update.type !== 'text',
+                });
+                this.#status.streamUpdates = (this.#status.streamUpdates ?? 0) + 1;
+              } catch (error) {
+                if (this.#signal?.aborted || error?.code === 'turn-stopped') throw error;
+                // An optional preview must not interrupt model generation.
+                // Try final delivery once the saved result is available.
+                progressCardUnavailable = true;
+                this.#logger.warn?.('[dsh-feishu] CardKit preview unavailable; continuing generation:', error.message);
+              }
             },
           };
           const completed = await askInWorkspaceSession({
+            onNotice: (notice) => this.#send(chatId, notice, { replyTo: messageId }),
             deferredDelivery: () => ({ coordinator: this.#deferred, chatId, replyToMessageId: messageId }),
             harness: this.#harness,
             state: this.#state,
@@ -5914,10 +6471,11 @@ export class FeishuHarnessBridge {
           markAskComplete(completed.sessionId);
           completedAnswer = completed.answer;
           completedArtifacts = completed.artifacts ?? [];
-          await controller.setContent(answerTextForDelivery(completedAnswer, completedArtifacts));
+          await controller.setContent(answerTextForDelivery(completedAnswer, completedArtifacts), { final: true });
           await this.#maybeSendVoiceReply(key, chatId, answerTextForDelivery(completedAnswer, completedArtifacts), messageId);
         },
       }, {
+        ...(this.#signal ? { signal: this.#signal } : {}),
         replyTo: messageId,
         ...(this.#replyInThreadFor(messageId)
           ? { replyInThread: true, onReplyThreadId: async (threadId) => this.#registerTopicReply(messageId, chatId, threadId) }
@@ -5925,6 +6483,17 @@ export class FeishuHarnessBridge {
       });
     } catch (error) {
       this.#status.streamErrors = (this.#status.streamErrors ?? 0) + 1;
+      if (this.#signal?.aborted || error?.code === 'turn-stopped') throw error;
+      if (error?.deliveryOutcome === 'unknown') {
+        // The card may already contain the answer. Never send that answer a
+        // second time; preserve independent result files and surface uncertainty.
+        if (completedArtifacts.length > 0) {
+          await this.#deliverArtifacts(chatId, messageId, completedArtifacts).catch((artifactError) => {
+            this.#logger.warn?.('[dsh-feishu] unable to deliver result files after uncertain CardKit delivery:', artifactError);
+          });
+        }
+        throw error;
+      }
       if (completedAnswer || completedArtifacts.length > 0) {
         this.#logger.warn?.(
           '[dsh-feishu] native stream failed after generation; sending final text:',
@@ -5933,7 +6502,7 @@ export class FeishuHarnessBridge {
         let textReceipt;
         let textSendError = null;
         try {
-          textReceipt = await this.#sendAnswerText(
+          textReceipt = await this.#sendAnswerMarkdown(
             chatId,
             answerTextForDelivery(completedAnswer, completedArtifacts),
             {
@@ -5972,6 +6541,7 @@ export class FeishuHarnessBridge {
 
       this.#logger.warn?.('[dsh-feishu] native stream unavailable; using text fallback:', error.message);
       const { sessionId, answer, artifacts = [] } = await askInWorkspaceSession({
+        onNotice: (notice) => this.#send(chatId, notice, { replyTo: messageId }),
         deferredDelivery: () => ({ coordinator: this.#deferred, chatId, replyToMessageId: messageId }),
         harness: this.#harness,
         state: this.#state,
@@ -5990,7 +6560,7 @@ export class FeishuHarnessBridge {
       let textReceipt;
       let textSendError = null;
       try {
-        textReceipt = await this.#sendAnswerText(
+        textReceipt = await this.#sendAnswerMarkdown(
           chatId,
           answerTextForDelivery(answer, artifacts),
           {
@@ -6078,6 +6648,7 @@ export class FeishuHarnessBridge {
       });
     }
     pending.chatId = event.message.chat_id;
+    pending.receiveIdType = 'chat_id';
     if (pending.needsPresentation) {
       try {
         await this.#presentInteraction(pending);
@@ -6133,9 +6704,17 @@ export class FeishuHarnessBridge {
   }
 
   async #submitQuestionAnswer(pending, answerText, { chatId, messageId, questionMessageId } = {}) {
+    const expectedIndex = pending.index;
+    try { if (pending.validate) await pending.validate(); }
+    catch {
+      if (chatId) await this.#send(chatId, INTERACTION_RESOLVED_TEXT(), { replyTo: messageId }).catch(() => undefined);
+      return;
+    }
+    if (pending.inactive || pending.submitting || pending.index !== expectedIndex) return;
     const question = pending.questions[pending.index];
     if (!question) return;
     pending.chatId = chatId ?? pending.chatId;
+    if (chatId) pending.receiveIdType = 'chat_id';
 
     // issue #162：已答状态卡以推进前的题号渲染，并整卡替换原提问卡。
     const answeredIndex = pending.index;
@@ -6270,12 +6849,72 @@ export class FeishuHarnessBridge {
     });
   }
 
+  /** Use the normal question/reply state machine without submitting a new IM prompt. */
+  async presentSessionSyncQuestion(interaction, context, { signal, completion } = {}) {
+    if (signal?.aborted || this.#signal?.aborted || this.#hasPendingInteraction(context.key)) return false;
+    let finished = false;
+    const cleanup = () => {
+      finished = true;
+      signal?.removeEventListener('abort', finish);
+      this.#signal?.removeEventListener('abort', onStop);
+    };
+    const finish = () => {
+      const pending = this.#pendingInteractions.get(context.key);
+      if (pending?.interactionId === interaction.interactionId) {
+        this.#rememberResolvedInteraction(context.key, pending);
+        this.#clearPendingInteraction(context.key, pending.interactionId);
+      }
+      cleanup();
+    };
+    const withdraw = async () => {
+      finish();
+      await interaction.withdraw?.();
+    };
+    const onStop = () => {
+      void withdraw().catch((error) => this.#logger.warn?.('[dsh-feishu] question withdrawal failed:', error?.code));
+    };
+    const validate = async () => {
+      try {
+        await context.validate?.();
+        if (finished || signal?.aborted || this.#signal?.aborted
+          || (!this.#accessPolicy && !this.#allowedSenderOpenIds.has('*')
+            && !this.#allowedSenderOpenIds.has(context.actor))
+          || !context.actor || !evaluateInboundAccess(this.#accessPolicy, {
+            conversationType: 'direct', senderIds: [context.actor], text: 'yes',
+          }).allowed) throw new Error('Question recipient is no longer available');
+      } catch (cause) {
+        await withdraw();
+        throw Object.assign(new Error('Question is no longer answerable', { cause }), { code: 'interaction-not-pending' });
+      }
+    };
+    signal?.addEventListener('abort', finish, { once: true });
+    this.#signal?.addEventListener('abort', onStop, { once: true });
+    Promise.resolve(completion).then(finish, finish);
+    try {
+      await validate();
+      await this.#handleInteraction(interaction, {
+        ...context, validate, onClear: cleanup, lifecycle: 'session-sync',
+      });
+      if (finished) finish(); // A completion during delivery must not leave a pending behind.
+      const available = !finished && this.#pendingInteractions.get(context.key)?.interactionId === interaction.interactionId;
+      if (!available) cleanup();
+      return available;
+    } catch (error) {
+      await withdraw();
+      throw error;
+    }
+  }
+
   async #handleInteraction(interaction, {
     key,
     actor,
     chatId,
     requiresMention,
     replyToMessageId,
+    receiveIdType,
+    validate,
+    onClear,
+    lifecycle = 'turn',
   }) {
     if (await this.#approvals.handleRequested(interaction, this.#approvalContext({
       key, actor, chatId, requiresMention, replyToMessageId,
@@ -6322,6 +6961,10 @@ export class FeishuHarnessBridge {
     }
     if (this.#interactionKeys.has(interactionId)) return;
     if (existing) {
+      if (interaction.withdraw) {
+        await interaction.withdraw();
+        return;
+      }
       await interaction.respond({
         ok: false,
         error: {
@@ -6346,6 +6989,10 @@ export class FeishuHarnessBridge {
       index: 0,
       chatId,
       replyToMessageId,
+      receiveIdType,
+      validate,
+      onClear,
+      lifecycle,
       queue: null,
       claimedReplyMessageId: null,
       submitting: false,
@@ -6371,6 +7018,8 @@ export class FeishuHarnessBridge {
   }
 
   async #presentInteraction(pending) {
+    if (pending.validate) await pending.validate();
+    if (pending.inactive) return;
     const question = pending.questions[pending.index];
     if (!question) return;
     const options = Array.isArray(question?.options) ? question.options : [];
@@ -6398,7 +7047,7 @@ export class FeishuHarnessBridge {
           index: pending.index,
           total: pending.questions.length,
         }),
-        { key: pending.key, replyTo: pending.replyToMessageId },
+        { key: pending.key, replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
       ).then((sent) => {
         presentedAsCard = true;
         return sent;
@@ -6406,12 +7055,14 @@ export class FeishuHarnessBridge {
         // Fall back to the plain-text question if the card cannot be sent.
         // If the text send also fails, let the error propagate so the pending
         // question is not marked as presented and the existing retry logic runs.
+        if (pending.inactive) return null;
+        if (pending.validate) await pending.validate();
         return this.#send(
           pending.chatId,
           harnessQuestionText(question, pending.index, pending.questions.length, {
             requiresMention: pending.requiresMention,
           }),
-          { replyTo: pending.replyToMessageId },
+          { replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
         );
       });
     } else {
@@ -6424,7 +7075,7 @@ export class FeishuHarnessBridge {
           pending.questions.length,
           { requiresMention: pending.requiresMention },
         ),
-        { replyTo: pending.replyToMessageId },
+        { replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
       );
     }
     if (messageId) {
@@ -6478,6 +7129,7 @@ export class FeishuHarnessBridge {
     this.#pendingInteractions.delete(key);
     this.#interactionKeys.delete(pending.interactionId);
     pending.inactive = true;
+    pending.onClear?.();
     return pending;
   }
 
@@ -6490,6 +7142,13 @@ export class FeishuHarnessBridge {
     if (!pending || pending.kind !== 'question') return;
     this.#rememberResolvedInteraction(key, pending);
     try {
+      // A synced question is owned by its upstream provider, not this IM turn.
+      // Withdraw the IM route so the provider also releases its delivery state;
+      // DS Bot's answer endpoint does not accept a Harness cancellation answer.
+      if (pending.lifecycle === 'session-sync' && pending.interaction.withdraw) {
+        await pending.interaction.withdraw();
+        return;
+      }
       await pending.interaction.respond({
         ok: false,
         error: {
@@ -6534,7 +7193,7 @@ export class FeishuHarnessBridge {
     else processingReaction.success();
   }
 
-  async #send(chatId, text, { replyTo } = {}) {
+  async #send(chatId, text, { replyTo, receiveIdType = 'chat_id' } = {}) {
     const content = JSON.stringify({ text });
     if (replyTo) {
       try {
@@ -6563,7 +7222,7 @@ export class FeishuHarnessBridge {
       }
     }
     const response = await this.#client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
+      params: { receive_id_type: receiveIdType },
       data: {
         receive_id: chatId,
         msg_type: 'text',

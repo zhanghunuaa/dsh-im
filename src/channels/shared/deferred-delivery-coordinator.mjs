@@ -1,3 +1,4 @@
+import { isSessionNotFound } from './session-error.mjs';
 import { createDeferredDeliveryRegistry, extractCompletedTurnAnswer } from './deferred-delivery.mjs';
 import { t } from './i18n.mjs';
 import { channelDeliveryFailure } from './message-failure.mjs';
@@ -105,7 +106,12 @@ export function createDeferredDeliveryCoordinator({
       }
       const outcome = targetTurn === null
         ? { found: false, endSeq: -1, turn: null }
-        : extractCompletedTurnAnswer(ordered, { turn: targetTurn, finalAnswerOnly });
+        : extractCompletedTurnAnswer(ordered, {
+          turn: targetTurn,
+          // A turn registered by a bot that hides process prose keeps that
+          // choice when it is delivered from the background.
+          finalAnswerOnly: entry.finalAnswerOnly === true || finalAnswerOnly,
+        });
       const hasStart = ordered.some((event) => event.type === 'turn/start' && event.data?.turn === targetTurn);
       if (!history.hasMore || hasStart) return { ...outcome, turn: targetTurn };
       const oldest = batch[0]?.seq;
@@ -159,7 +165,7 @@ export function createDeferredDeliveryCoordinator({
       return 'delivered';
     } catch (error) {
       if (activeSignal.aborted) return 'none';
-      if (error?.code === 'session-not-found') { await remove(entry); return 'none'; }
+      if (isSessionNotFound(error?.code)) { await remove(entry); return 'none'; }
       const current = await pending(id);
       if (!current) return 'none';
       if (!sending) {

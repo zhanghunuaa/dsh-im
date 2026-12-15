@@ -11,6 +11,25 @@ import {
 
 const options = { referenceId: 'MF-TEST01', at: 123 };
 
+test('bound DS Bot session switches explain the required unbind without leaking error details', () => {
+  const failure = classifyMessageFailure({ code: 'ds-bot-bound', message: 'private binding details' }, options);
+  assert.equal(failure.code, 'DS_BOT_BOUND');
+  assert.match(failure.message, /绑定 DS Bot.*解除绑定/);
+  assert.doesNotMatch(JSON.stringify(publicMessageFailure(failure)), /private binding details/);
+});
+
+test('missing Sessions accept both RPC codes without changing the original error', () => {
+  for (const code of ['session-not-found', 'session/not-found']) {
+    const error = Object.freeze({ code, message: 'private session path' });
+    const failure = classifyMessageFailure(error, options);
+    assert.equal(failure.code, 'SESSION_NOT_FOUND');
+    assert.equal(failure.reason, 'SESSION_NOT_FOUND');
+    assert.match(failure.message, /\/new/u);
+    assert.doesNotMatch(JSON.stringify(failure), /private session path/u);
+    assert.equal(error.code, code);
+  }
+});
+
 test('unknown transport failures reuse normalized timeout and network evidence', () => {
   for (const [error, code, reason] of [
     [new DOMException('private timeout detail', 'TimeoutError'), 'REQUEST_TIMEOUT', 'timeout'],
@@ -50,6 +69,25 @@ test('known business failures and explicit input guidance keep priority over tra
   assert.equal(classifyMessageFailure({ code: 'ETIMEDOUT' }, {
     ...options, reason: 'image-invalid', userMessage: '当前图片无法处理。',
   }).code, 'INPUT_INVALID');
+});
+
+test('prompt-submit timeouts keep a distinct submission-timeout notice', () => {
+  const failure = classifyMessageFailure({
+    code: 'harness-timeout', method: 'session.prompt',
+    details: { stage: 'prompt.submit', submissionState: 'unknown' },
+  }, options);
+  assert.equal(failure.code, 'HARNESS_RESULT_UNCERTAIN');
+  assert.match(failure.message, /提交请求超时/u);
+  assert.match(failure.message, /不要立即重复提交/u);
+  assert.doesNotMatch(failure.message, /任务可能已经开始/u);
+
+  const replyStage = classifyMessageFailure({
+    code: 'harness-timeout', method: 'session.history',
+    details: { stage: 'reply.wait', submissionState: 'accepted' },
+  }, options);
+  assert.equal(replyStage.code, 'HARNESS_RESULT_UNCERTAIN');
+  assert.match(replyStage.message, /任务可能已经开始/u);
+  assert.doesNotMatch(replyStage.message, /提交请求超时/u);
 });
 
 test('uncertain Telegram delivery does not become a safe-to-retry timeout', () => {
@@ -211,6 +249,10 @@ test('message failures use verified turn-end provider codes without exposing pro
     ['STREAM_CLOSED', 'MODEL_STREAM'],
     ['EMPTY_RESPONSE', 'MODEL_EMPTY_REPLY'],
     ['CONTENT_FILTER', 'MODEL_CONTENT_REJECTED'],
+    ['CONTENT_REFUSED', 'MODEL_CONTENT_REJECTED'],
+    ['ACCOUNT_QUOTA', 'MODEL_QUOTA'],
+    ['PI_AI_ERROR', 'MODEL_SERVICE'],
+    ['INVALID_REQUEST', 'MODEL_REQUEST_REJECTED'],
   ]) {
     const failure = classifyMessageFailure({
       code: 'harness-turn-failed',
@@ -228,6 +270,63 @@ test('message failures use verified turn-end provider codes without exposing pro
   assert.equal(classifyMessageFailure({
     code: 'harness-turn-failed', providerCode: 'PRIVATE_PROVIDER_CODE',
   }, options).code, 'INTERNAL_UNKNOWN');
+
+  // A provider refusal is not a stream defect: older DSH reports it as
+  // MALFORMED_RESPONSE, newer DSH as CONTENT_REFUSED. Both must tell the user to
+  // adjust the request instead of retrying an identical one.
+  assert.equal(classifyMessageFailure({
+    code: 'harness-turn-failed',
+    providerCode: 'MALFORMED_RESPONSE',
+    message: 'DeepSeek Messages stream: unsupported stop reason refusal',
+  }, options).code, 'MODEL_CONTENT_REJECTED');
+  assert.equal(classifyMessageFailure({
+    code: 'harness-turn-failed',
+    providerCode: 'MALFORMED_RESPONSE',
+    details: { message: 'stop reason refusal' },
+  }, options).code, 'MODEL_CONTENT_REJECTED');
+  // Unrelated malformed responses must keep the stream classification.
+  assert.equal(classifyMessageFailure({
+    code: 'harness-turn-failed',
+    providerCode: 'MALFORMED_RESPONSE',
+    message: 'tool input is invalid JSON',
+  }, options).code, 'MODEL_STREAM');
+  assert.equal(classifyMessageFailure({
+    code: 'harness-turn-failed', providerCode: 'MALFORMED_RESPONSE',
+  }, options).code, 'MODEL_STREAM');
+});
+
+test('a turn failure that names its provider code keeps that code in the public diagnostics', () => {
+  // The provider code is the only thing that tells an exhausted balance, an
+  // upstream provider error and a rejected request apart. It used to be
+  // dropped as a non-numeric value, so every one of them arrived as the
+  // unknown-error notice with no code left to act on.
+  const balance = classifyMessageFailure({
+    code: 'harness-turn-failed', providerCode: 'ACCOUNT_QUOTA',
+    message: 'Insufficient Balance (request_id: private)',
+  }, options);
+  assert.equal(balance.code, 'MODEL_QUOTA');
+  assert.match(balance.message, /额度或余额不足/u);
+  assert.equal(balance.details.providerCode, 'ACCOUNT_QUOTA');
+  assert.equal(publicMessageFailure(balance).details.providerCode, 'ACCOUNT_QUOTA');
+  assert.doesNotMatch(JSON.stringify(balance), /Insufficient Balance|private/u);
+
+  const provider = classifyMessageFailure({
+    code: 'harness-turn-failed', providerCode: 'PI_AI_ERROR',
+  }, options);
+  assert.equal(provider.code, 'MODEL_SERVICE');
+  assert.match(provider.message, /模型服务暂时异常/u);
+
+  const rejected = classifyMessageFailure({
+    code: 'harness-turn-failed', providerCode: 'INVALID_REQUEST',
+  }, options);
+  assert.equal(rejected.code, 'MODEL_REQUEST_REJECTED');
+  assert.match(rejected.message, /\/compact/u);
+
+  const unmapped = classifyMessageFailure({
+    code: 'harness-turn-failed', providerCode: 'VENDOR_SPECIFIC_CODE',
+  }, options);
+  assert.equal(unmapped.code, 'INTERNAL_UNKNOWN');
+  assert.equal(unmapped.details.providerCode, 'VENDOR_SPECIFIC_CODE');
 });
 
 test('message failure text contains a safe code and traceable reference', () => {

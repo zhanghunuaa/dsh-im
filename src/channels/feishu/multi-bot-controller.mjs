@@ -579,13 +579,17 @@ export class MultiBotDshFeishuController {
     });
   }
 
-  async #deliveryAccount(config) {
+  async #deliveryAccount(config, signal) {
     let verified;
     try {
+      signal?.throwIfAborted();
       const resolved = await this.#credentials.resolve(config.secretRef);
+      signal?.throwIfAborted();
       if (!resolved?.value) throw new Error('Account credentials unavailable');
-      verified = await this.#verifyApp({ appId: config.appId, appSecret: resolved.value, domain: config.domain });
+      verified = await this.#verifyApp({ appId: config.appId, appSecret: resolved.value, domain: config.domain,
+        ...(signal ? { signal } : {}) });
     } catch (cause) {
+      signal?.throwIfAborted();
       const error = new Error('Account credentials could not be verified', { cause });
       error.code = 'account-unverified';
       throw error;
@@ -601,16 +605,16 @@ export class MultiBotDshFeishuController {
     return { fingerprint, ...(verified.name ? { name: verified.name } : {}) };
   }
 
-  async describeDeliveryAccount(botId) {
+  async describeDeliveryAccount(botId, { signal } = {}) {
     this.#assertOpen('capability-unavailable');
     return this.#withBotTransition(botId, async () => {
       this.#assertOpen('capability-unavailable');
       const config = this.#requireBot(botId);
-      const account = await this.#deliveryAccount(config);
+      const account = await this.#deliveryAccount(config, signal);
       this.#assertOpen('capability-unavailable');
       return { version: 1, botId, channel: 'feishu', account,
         connected: isConnected(connectionStatus(this.#runtimes.get(botId))),
-        capabilities: ['proactive-text-checked', 'proactive-receipt-checked', 'exclusive-text-consumer', 'reply-text-checked', 'history-text-checked', 'thread-history-text-checked'] };
+        capabilities: ['proactive-text-checked', 'proactive-receipt-checked', 'proactive-card-checked', 'exclusive-text-consumer', 'reply-text-checked', 'history-text-checked', 'thread-history-text-checked'] };
     });
   }
 
@@ -689,6 +693,32 @@ export class MultiBotDshFeishuController {
     });
   }
 
+  async deliverProactiveCard(botId, text, { signal, resolveTarget, messageId, onDispatch }) {
+    return this.#withBotTransition(botId, async () => {
+      this.#assertOpen('capability-unavailable');
+      signal.throwIfAborted();
+      const config = this.#requireBot(botId);
+      const account = await this.#deliveryAccount(config, signal);
+      this.#assertOpen('capability-unavailable');
+      signal.throwIfAborted();
+      const runtime = this.#runtimes.get(botId);
+      if (!isConnected(connectionStatus(runtime)) || typeof runtime.deliverProactiveCard !== 'function') {
+        throw Object.assign(new Error('bot-not-connected'), { code: 'bot-not-connected' });
+      }
+      return runtime.deliverProactiveCard(text, {
+        signal, messageId, onDispatch,
+        account: { appId: config.appId, domain: config.domain, botOpenId: config.botOpenId },
+        resolveTarget: () => {
+          this.#assertOpen('capability-unavailable');
+          if (externalAccountOwnership(this.#requireBot(botId)) !== externalAccountOwnership(config)) {
+            throw Object.assign(new Error('account-changed'), { code: 'account-changed' });
+          }
+          return resolveTarget(account.fingerprint);
+        },
+      });
+    });
+  }
+
   async sendProactiveText(botId, target, text, options = {}) {
     const checked = options.expectedFingerprint !== undefined;
     this.#assertOpen(checked ? 'capability-unavailable' : undefined);
@@ -728,6 +758,18 @@ export class MultiBotDshFeishuController {
       if (!isConnected(connectionStatus(runtime))
         || typeof runtime.presentSessionSyncApproval !== 'function') return false;
       return runtime.presentSessionSyncApproval(target, interaction, options);
+    });
+  }
+
+  async presentSessionSyncQuestion(botId, target, interaction, options = {}) {
+    this.#assertOpen();
+    return this.#withBotTransition(botId, async () => {
+      this.#assertOpen();
+      this.#requireBot(botId);
+      const runtime = this.#runtimes.get(botId);
+      if (!isConnected(connectionStatus(runtime))
+        || typeof runtime.presentSessionSyncQuestion !== 'function') return false;
+      return runtime.presentSessionSyncQuestion(target, interaction, options);
     });
   }
 
@@ -772,6 +814,20 @@ export class MultiBotDshFeishuController {
       const config = this.#requireBot(botId);
       const saved = await this.#configStore.saveBot({ ...config, mentionTopicReply });
       this.#runtimes.get(botId)?.setMentionTopicReply?.(saved.mentionTopicReply);
+      this.#touch();
+      return this.status(botId);
+    }));
+  }
+
+  async updateMenuOnNew(botId, menuOnNew) {
+    this.#assertOpen();
+    if (typeof menuOnNew !== 'boolean') {
+      throw new TypeError('Invalid Feishu new-session menu flag');
+    }
+    return this.#serializeConfig(() => this.#withBotTransition(botId, async () => {
+      const config = this.#requireBot(botId);
+      const saved = await this.#configStore.saveBot({ ...config, menuOnNew });
+      this.#runtimes.get(botId)?.setMenuOnNew?.(saved.menuOnNew);
       this.#touch();
       return this.status(botId);
     }));
@@ -918,6 +974,7 @@ export class MultiBotDshFeishuController {
         configured: true,
         groupResponseMode: normalizeFeishuGroupResponseMode(config.groupResponseMode),
         mentionTopicReply: config.mentionTopicReply !== false,
+        menuOnNew: config.menuOnNew !== false,
         stepPush: config.stepPush === true,
         stepPushMode: normalizeFeishuStepPushMode(config.stepPushMode),
         stepCardPanels: normalizeFeishuStepCardPanels(config.stepCardPanels),

@@ -27,6 +27,9 @@ import {
   SLACK_ENDPOINTS,
   createSlackRpcHandler,
 } from '../../../plugin-src/host/channels/slack/rpc.mjs';
+import { keepEventLoopAlive } from '../../helpers/loop-keeper.mjs';
+
+keepEventLoopAlive();
 
 const BOT_TOKEN = `xoxb-${'0'.repeat(24)}-not-a-real-token`;
 const APP_TOKEN = `xapp-${'0'.repeat(24)}-not-a-real-token`;
@@ -773,6 +776,16 @@ test('Slack controller stores two protected credential references and exposes ne
   const stored = await readFile(configPath, 'utf8');
   assert.doesNotMatch(stored, new RegExp(BOT_TOKEN));
   assert.doesNotMatch(stored, new RegExp(APP_TOKEN));
+  const botMessageAccess = { channels: ['C12345678'], senders: ['B12345678'] };
+  const updatedStatus = await controller.updateBotMessageAccess(identity.botId, botMessageAccess);
+  assert.deepEqual(updatedStatus.bots[0].botMessageAccess, botMessageAccess);
+  assert.deepEqual(
+    JSON.parse(await readFile(configPath, 'utf8')).bots[0].botMessageAccess,
+    botMessageAccess,
+  );
+  // Rebinding the same bot must keep the saved whitelist.
+  await controller.bindCredentials({ botToken: BOT_TOKEN, appToken: APP_TOKEN });
+  assert.deepEqual(controller.status().bots[0].botMessageAccess, botMessageAccess);
   await controller.sendConnectionTest(identity.botId);
   assert.match(connectionTests[0], /DeepSeek Harness/);
   assert.match(connectionTests[0], /T1234••• · U1234•••/);
@@ -807,6 +820,10 @@ test('Slack RPC requires exactly two tokens and strips all credential internals'
       totals: { configured: 1, connected: 1 },
     }),
     sendConnectionTest: async (botId) => { connectionTests.push(botId); },
+    updateBotMessageAccess: async (botId, access) => ({
+      bots: [{ botId, botMessageAccess: access }],
+      totals: { configured: 1, connected: 0 },
+    }),
     deleteBot: async () => ({ bots: [], totals: { configured: 0, connected: 0 } }),
   };
   const handler = createSlackRpcHandler(controller);
@@ -835,6 +852,22 @@ test('Slack RPC requires exactly two tokens and strips all credential internals'
   assert.equal(tested.ok, true);
   assert.deepEqual(tested.value.testMessage, { sent: true });
   assert.deepEqual(connectionTests, ['slack_1234567890abcdef12345678']);
+
+  const access = { channels: ['C12345678'], senders: ['B12345678'] };
+  const savedAccess = await handler(SLACK_ENDPOINTS.setBotMessageAccess, {
+    botId: 'slack_1234567890abcdef12345678',
+    access,
+  });
+  assert.equal(savedAccess.ok, true);
+  assert.deepEqual(savedAccess.value.bots[0].botMessageAccess, access);
+  const invalidAccess = await handler(SLACK_ENDPOINTS.setBotMessageAccess, {
+    botId: 'slack_1234567890abcdef12345678',
+    access: { channels: ['C12345678'] },
+  });
+  assert.deepEqual(invalidAccess, {
+    ok: false,
+    error: { code: 'bad-request', message: '请提交有效的机器人消息白名单。' },
+  });
 });
 
 test('Slack RPC never sends a connection test after reconnect is cancelled', async () => {
@@ -929,6 +962,108 @@ test('Slack normalizes direct messages and addressed channel events', () => {
     },
   }, 'U12345678');
   assert.equal(botMessage, null);
+});
+
+test('Slack admits bot and app messages only when channel and sender are both whitelisted', () => {
+  const access = {
+    channels: ['C12345678'],
+    senders: ['B12345678', 'A12345678'],
+  };
+  const botMessage = {
+    event_id: 'Ev-bot-1',
+    team_id: 'T12345678',
+    event: {
+      type: 'message',
+      channel_type: 'channel',
+      channel: 'C12345678',
+      bot_id: 'B12345678',
+      subtype: 'bot_message',
+      ts: '1700000000.101',
+      text: 'deploy finished',
+    },
+  };
+  const admitted = normalizeSlackEvent(botMessage, 'U12345678', {
+    botMessageAccess: access,
+  });
+  assert.ok(admitted);
+  assert.equal(admitted.senderId, 'B12345678');
+  assert.equal(admitted.senderIsBot, false);
+  assert.equal(admitted.kind, 'group');
+  assert.equal(admitted.addressed, false);
+
+  const wrongChannel = normalizeSlackEvent({
+    ...botMessage,
+    event_id: 'Ev-bot-2',
+    event: { ...botMessage.event, channel: 'C99999999' },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.equal(wrongChannel, null);
+
+  const wrongSender = normalizeSlackEvent({
+    ...botMessage,
+    event_id: 'Ev-bot-3',
+    event: { ...botMessage.event, bot_id: 'B99999999' },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.equal(wrongSender, null);
+
+  const channelOnly = normalizeSlackEvent(botMessage, 'U12345678', {
+    botMessageAccess: { channels: ['C12345678'], senders: [] },
+  });
+  assert.equal(channelOnly, null);
+
+  const appMessage = normalizeSlackEvent({
+    event_id: 'Ev-app-1',
+    event: {
+      type: 'message',
+      channel_type: 'channel',
+      channel: 'C12345678',
+      app_id: 'A12345678',
+      subtype: 'bot_message',
+      ts: '1700000000.102',
+      text: 'pr opened',
+    },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.ok(appMessage);
+  assert.equal(appMessage.senderId, 'A12345678');
+
+  const appMention = normalizeSlackEvent({
+    event_id: 'Ev-app-mention',
+    event: {
+      type: 'app_mention',
+      channel: 'C12345678',
+      app_id: 'A12345678',
+      ts: '1700000000.103',
+      text: '<@U12345678> summarize',
+    },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.ok(appMention);
+  assert.equal(appMention.addressed, true);
+
+  const ownBotMessage = normalizeSlackEvent({
+    ...botMessage,
+    event_id: 'Ev-self',
+    event: { ...botMessage.event, bot_id: 'B99999999' },
+  }, 'U12345678', {
+    botMessageAccess: { channels: ['C12345678'], senders: ['B99999999'] },
+    selfBotId: 'B99999999',
+  });
+  assert.ok(ownBotMessage);
+  assert.equal(ownBotMessage.senderIsBot, true);
+
+  const changedMessage = normalizeSlackEvent({
+    ...botMessage,
+    event_id: 'Ev-changed',
+    event: { ...botMessage.event, subtype: 'message_changed' },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.equal(changedMessage, null);
+
+  const directBotMessage = normalizeSlackEvent({
+    event_id: 'Ev-dm-bot',
+    event: {
+      type: 'message', channel_type: 'im', channel: 'D12345678',
+      bot_id: 'B12345678', ts: '1700000000.104', text: 'dm',
+    },
+  }, 'U12345678', { botMessageAccess: access });
+  assert.equal(directBotMessage, null);
 });
 
 test('Slack keeps thread roots as lazy reply references without loading non-thread messages', async () => {
@@ -1233,6 +1368,77 @@ test('Slack runtime forwards the live access policy provider into its shared bri
   }
 });
 
+test('Slack runtime applies the live bot message whitelist before the bridge', async () => {
+  let socket;
+  const runtime = new SlackRuntime({
+    config: {
+      botId: 'slack_bot_access',
+      platformId: 'T12345678:U12345678',
+      name: 'DeepSeek Harness',
+    },
+    botToken: BOT_TOKEN,
+    appToken: APP_TOKEN,
+    harness: { ensureRunning: async () => true },
+    state: { hasSeen: () => false, markSeen: async () => {} },
+    botMessageAccess: () => ({
+      channels: ['C12345678'],
+      senders: ['B87654321'],
+    }),
+    createApi: () => ({
+      authTest: async () => ({
+        team_id: 'T12345678',
+        user_id: 'U12345678',
+        bot_id: 'B12345678',
+      }),
+      openConnection: async () => ({ url: 'wss://wss-primary.slack.com/link/?ticket=test' }),
+    }),
+    createWebSocket: () => {
+      socket = new FakeSocket();
+      queueMicrotask(() => socket.emit('message', {
+        data: JSON.stringify({
+          type: 'hello',
+          connection_info: { app_id: 'A12345678' },
+        }),
+      }));
+      return socket;
+    },
+    logger: { warn() {}, error(...args) { assert.fail(args.join(' ')); } },
+  });
+
+  const emit = (eventId, botId) => socket.emit('message', {
+    data: JSON.stringify({
+      envelope_id: `env-${eventId}`,
+      type: 'events_api',
+      payload: {
+        type: 'event_callback',
+        api_app_id: 'A12345678',
+        event_id: eventId,
+        event: {
+          type: 'message',
+          channel_type: 'channel',
+          channel: 'C12345678',
+          bot_id: botId,
+          subtype: 'bot_message',
+          ts: '1700000000.201',
+          text: 'whitelist probe',
+        },
+      },
+    }),
+  });
+
+  try {
+    await runtime.start();
+    emit('Ev-allowed-bot', 'B87654321');
+    await eventually(() => runtime.status.messagesRejected === 1);
+    emit('Ev-unlisted-bot', 'B00000000');
+    emit('Ev-self-bot', 'B12345678');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runtime.status.messagesRejected, 1);
+  } finally {
+    await runtime.stop();
+  }
+});
+
 test('Slack runtime opens Socket Mode, acknowledges envelopes, and becomes ready', async () => {
   let socket;
   const abortMark = deferred();
@@ -1391,4 +1597,142 @@ test('slack synced approval accepts the DM recipient, never the channel id as ac
     await eventually(() => result);
     assert.equal(result.value.outcome, 'allowed-once');
   } finally { await runtime.stop(); }
+});
+
+test('Slack chat.update uses markdown_text and never parse:none', async () => {
+  const calls = [];
+  const api = new SlackApi({
+    botToken: BOT_TOKEN,
+    fetchImpl: async (url, options) => {
+      calls.push({ method: url.pathname.split('/').pop(), body: JSON.parse(options.body) });
+      return jsonResponse({ ok: true, ts: '1700000000.100' });
+    },
+  });
+  await api.updateMessage({
+    channelId: 'C12345678',
+    ts: '1700000000.100',
+    text: '**PR**：done',
+  });
+  assert.deepEqual(calls[0].body, {
+    channel: 'C12345678',
+    ts: '1700000000.100',
+    markdown_text: '**PR**：done',
+    link_names: false,
+  });
+  await assert.rejects(
+    async () => api.updateMessage({ channelId: 'C12345678', ts: '1700000000.100', text: 'x'.repeat(12_001) }),
+    /markdown_text exceeds/,
+  );
+});
+
+test('Slack stream finalize keeps rewritten Markdown instead of parse:none text', async () => {
+  const calls = [];
+  const warnings = [];
+  const client = new SlackBotClient({
+    logger: { warn: (message) => warnings.push(message) },
+    api: {
+      startStream: async () => ({ ts: '1700000000.100' }),
+      appendStream: async (request) => { calls.push({ method: 'append', request }); },
+      stopStream: async (request) => { calls.push({ method: 'stop', request }); },
+      updateMessage: async (request) => { calls.push({ method: 'update', request }); },
+      postMessage: async (request) => {
+        calls.push({ method: 'post', request });
+        return { ts: '1700000000.200' };
+      },
+    },
+  });
+  const stream = await client.openStream({
+    channelId: 'C12345678',
+    threadTs: '1700000000.001',
+    recipientUserId: 'U12345678',
+    recipientTeamId: 'T12345678',
+  });
+  stream.update('draft answer');
+  await eventually(() => calls.some((call) => call.method === 'append'));
+  await stream.finish('**PR**：done');
+  const update = calls.find((call) => call.method === 'update');
+  assert.equal(update.request.text, '**PR**：done');
+  assert.equal(calls.some((call) => call.method === 'post'), false);
+  assert.match(warnings[0], /prefix-mismatch/);
+  assert.doesNotMatch(warnings[0], /\*\*PR\*\*/);
+
+  const longCalls = [];
+  const longClient = new SlackBotClient({
+    logger: { warn() {} },
+    api: {
+      startStream: async () => ({ ts: '1700000000.101' }),
+      appendStream: async () => {},
+      stopStream: async () => {},
+      updateMessage: async (request) => { longCalls.push({ method: 'update', request }); },
+      postMessage: async (request) => {
+        longCalls.push({ method: 'post', request });
+        return { ts: '1700000000.201' };
+      },
+    },
+  });
+  const longStream = await longClient.openStream({
+    channelId: 'C12345678',
+    threadTs: '1700000000.001',
+  });
+  longStream.update('draft answer');
+  await eventually(() => longCalls.length === 0);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await longStream.finish(`**PR**\n${'x'.repeat(11_100)}`);
+  assert.ok(longCalls.find((call) => call.method === 'update').request.text.length <= 11_000);
+  assert.equal(longCalls.filter((call) => call.method === 'post').every((call) => call.request.format === 'markdown_text'), true);
+});
+
+test('Slack delivery retries markdown_text after a block rejection', async () => {
+  const calls = [];
+  const warnings = [];
+  const client = new SlackBotClient({
+    logger: { warn: (message) => warnings.push(message) },
+    api: {
+      postMessage: async (request) => {
+        calls.push(request);
+        if (request.format === 'markdown') {
+          const error = new Error('rejected');
+          error.providerCode = 'invalid_blocks';
+          throw error;
+        }
+        return { ts: '1700000000.300' };
+      },
+    },
+  });
+  const text = '**PR**：done\n| 检查 | 结果 |\n| --- | --- |\n| a | b |';
+  const result = await client.sendDelivery(
+    { channelId: 'C12345678', threadTs: '1700000000.001' },
+    { kind: 'text', format: 'markdown', text },
+  );
+  assert.deepEqual(calls.map((call) => call.format), ['markdown', 'markdown_text']);
+  assert.equal(calls[1].text, text);
+  assert.deepEqual(result.providerMessageIds, ['1700000000.300']);
+  assert.match(warnings[0], /invalid_blocks/);
+  assert.doesNotMatch(warnings[0], /\*\*PR\*\*/);
+});
+
+test('Slack delivery sends literal text when Markdown itself is rejected', async () => {
+  const calls = [];
+  const client = new SlackBotClient({
+    logger: { warn() {} },
+    api: {
+      postMessage: async (request) => {
+        calls.push(request);
+        if (request.format !== 'literal') {
+          const error = new Error('bad markdown');
+          error.providerCode = 'invalid_markdown';
+          throw error;
+        }
+        return { ts: '1700000000.301' };
+      },
+    },
+  });
+  const text = '**not mrkdwn**';
+  const result = await client.sendDelivery(
+    { channelId: 'C12345678' },
+    { kind: 'text', format: 'markdown', text },
+  );
+  assert.deepEqual(calls.map((call) => call.format), ['markdown', 'literal']);
+  assert.equal(calls[1].text, text);
+  assert.deepEqual(result.providerMessageIds, ['1700000000.301']);
 });

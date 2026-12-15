@@ -95,5 +95,5 @@ export function installInboundTtlRpc(ctx, options = {}) {
     }
     return ttl(endpoint, payload, signal);
   };
-  return registerManagementRpc(ctx, INBOUND_TTL_RPC_CHANNEL, handler, { authority: 'loopback' });
+  return registerManagementRpc(ctx, INBOUND_TTL_RPC_CHANNEL, handler, { authority: options.config?.rpcAuthority });
 }

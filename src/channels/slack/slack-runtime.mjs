@@ -5,11 +5,18 @@ import { chunkMarkdownParts } from '../shared/markdown-chunks.mjs';
 import { createTextDeliveryBlock } from '../shared/semantic/delivery.mjs';
 import { t } from '../shared/i18n.mjs';
 import { SlackApi } from './slack-api.mjs';
+import {
+  EMPTY_SLACK_BOT_MESSAGE_ACCESS,
+  allowsSlackBotMessage,
+  normalizeSlackBotMessageAccess,
+} from './bot-message-access.mjs';
 import { createSlackBridgeStatus, SlackHarnessBridge } from './slack-bridge.mjs';
 
 const RECONNECT_DELAYS_MS = Object.freeze([1_000, 3_000, 5_000, 10_000, 30_000]);
 const SLACK_MESSAGE_LIMIT = 38_000;
 const SLACK_STREAM_CHUNK_LIMIT = 11_000;
+const SLACK_MARKDOWN_BLOCK_REJECTION = Object.freeze(['invalid_blocks', 'invalid_blocks_format']);
+const SLACK_MARKDOWN_REJECTION = Object.freeze([...SLACK_MARKDOWN_BLOCK_REJECTION, 'invalid_markdown']);
 const IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 
 function addSocketListener(socket, event, listener) {
@@ -163,24 +170,52 @@ export function normalizeSlackEvent(payload, botUserId, {
   loadFileStream = loadFile,
   loadFileInfo = async () => { throw new Error('Slack file metadata loader is unavailable'); },
   loadReply = async () => { throw new Error('Slack reply loader is unavailable'); },
+  botMessageAccess = EMPTY_SLACK_BOT_MESSAGE_ACCESS,
+  selfBotId = '',
+  selfAppId = '',
 } = {}) {
   const event = payload?.event;
-  if (!event || !payload?.event_id || !event.channel || !event.user || !event.ts) return null;
+  if (!event || !payload?.event_id || !event.channel || !event.ts) return null;
   const direct = event.type === 'message' && event.channel_type === 'im';
   const mentioned = event.type === 'app_mention';
   const group = event.type === 'message' && ['channel', 'group'].includes(event.channel_type);
   if (!direct && !mentioned && !group) return null;
-  if ((event.subtype && event.subtype !== 'file_share') || event.bot_id || event.app_id) return null;
+  const channelId = String(event.channel);
+  // Bot/app traffic is admitted only when the channel and the sender are both
+  // whitelisted. Direct messages keep the original filter even when a channel
+  // happens to share the same id.
+  const botMessage = (group || mentioned)
+    && Boolean(event.bot_id || event.app_id || event.subtype === 'bot_message');
+  const allowedBotMessage = botMessage && allowsSlackBotMessage(botMessageAccess, {
+    channelId,
+    botId: typeof event.bot_id === 'string' ? event.bot_id : undefined,
+    appId: typeof event.app_id === 'string' ? event.app_id : undefined,
+    userId: typeof event.user === 'string' ? event.user : undefined,
+  });
+  const senderIds = [event.user, event.bot_id, event.app_id]
+    .filter((id) => typeof id === 'string' && id !== '')
+    .map((id) => String(id));
+  const senderId = senderIds[0] ?? '';
+  if (!senderId) return null;
+  if (event.subtype && event.subtype !== 'file_share'
+    && !(allowedBotMessage && event.subtype === 'bot_message')) return null;
+  if ((event.bot_id || event.app_id) && !allowedBotMessage) return null;
+  const senderAlternateId = senderIds.find((id) => id !== senderId);
   const threadTs = String(event.thread_ts ?? event.ts);
   const replyTo = slackThreadReplyReference(event, loadReply);
   return {
     messageId: String(payload.event_id),
-    senderId: String(event.user),
-    senderIsBot: String(event.user) === String(botUserId),
+    senderId,
+    ...(senderAlternateId ? { senderAlternateId } : {}),
+    senderIsBot: (typeof event.user === 'string' && String(event.user) === String(botUserId))
+      || (selfBotId !== '' && typeof event.bot_id === 'string'
+        && event.bot_id === String(selfBotId))
+      || (selfAppId !== '' && typeof event.app_id === 'string'
+        && event.app_id === String(selfAppId)),
     kind: direct ? 'direct' : 'group',
-    conversationId: direct ? String(event.channel) : `${event.channel}:${threadTs}`,
+    conversationId: direct ? channelId : `${channelId}:${threadTs}`,
     contextSource: () => ({
-      chatId: String(event.channel),
+      chatId: channelId,
       threadId: event.thread_ts ? String(event.thread_ts) : undefined,
     }),
     content: stripBotMention(event.text ?? '', botUserId),
@@ -194,17 +229,25 @@ export function normalizeSlackEvent(payload, botUserId, {
     ...(replyTo ? { replyTo } : {}),
     addressed: direct || mentioned,
     reactionTarget: {
-      channelId: String(event.channel),
+      channelId,
       messageTs: String(event.ts),
     },
     replyTarget: {
-      channelId: String(event.channel),
+      channelId,
       threadTs,
-      recipientUserId: String(event.user),
+      recipientUserId: senderId,
       recipientTeamId: String(event.user_team ?? payload.team_id ?? ''),
     },
-    connectionTestTarget: { channelId: String(event.channel) },
+    connectionTestTarget: { channelId },
   };
+}
+
+function resolveBotMessageAccess(provider) {
+  try {
+    return normalizeSlackBotMessageAccess(provider());
+  } catch {
+    return EMPTY_SLACK_BOT_MESSAGE_ACCESS;
+  }
 }
 
 export function isSlackToolProgress(text) {
@@ -304,18 +347,40 @@ async function createSlackMessageStream({ api, target, signal, logger }) {
       if (!broken && first.startsWith(appended)) {
         await appendInChunks(api, target, ts, first.slice(appended.length), signal);
         await api.stopStream({ channelId: target.channelId, ts, signal });
+        for (const chunk of chunks.slice(1)) {
+          const result = await api.postMessage({
+            channelId: target.channelId,
+            threadTs: target.threadTs,
+            text: chunk,
+            signal,
+          });
+          if (typeof result?.ts === 'string' && result.ts) providerMessageIds.push(result.ts);
+        }
       } else {
+        const reason = broken ? 'broken' : 'prefix-mismatch';
         await api.stopStream({ channelId: target.channelId, ts, signal }).catch(() => undefined);
-        await api.updateMessage({ channelId: target.channelId, ts, text: first, signal });
-      }
-      for (const chunk of chunks.slice(1)) {
-        const result = await api.postMessage({
+        const source = typeof text === 'string' && text.trim() ? text.trim() : t('处理完成。');
+        const parts = chunkMarkdownParts(source, SLACK_STREAM_CHUNK_LIMIT);
+        const markdownParts = parts.length > 0 ? parts : [{ markdown: source }];
+        logger?.warn?.(
+          `[dsh-im:slack] stream finalize fell back to chat.update (${reason}, length ${markdownParts[0].markdown.length})`,
+        );
+        await api.updateMessage({
           channelId: target.channelId,
-          threadTs: target.threadTs,
-          text: chunk,
+          ts,
+          text: markdownParts[0].markdown,
           signal,
         });
-        if (typeof result?.ts === 'string' && result.ts) providerMessageIds.push(result.ts);
+        for (const chunk of markdownParts.slice(1)) {
+          const result = await api.postMessage({
+            channelId: target.channelId,
+            threadTs: target.threadTs,
+            text: chunk.markdown,
+            format: 'markdown_text',
+            signal,
+          });
+          if (typeof result?.ts === 'string' && result.ts) providerMessageIds.push(result.ts);
+        }
       }
     },
     cancel() {
@@ -337,6 +402,41 @@ export class SlackBotClient {
     this.#api = api;
     this.#signal = signal;
     this.#logger = logger;
+  }
+
+  #postMarkdown(target, text, format) {
+    return this.#api.postMessage({
+      channelId: target.channelId,
+      threadTs: target.threadTs,
+      text,
+      format,
+      signal: this.#signal,
+    });
+  }
+
+  async #recoverRejectedMarkdown(target, chunk, error) {
+    // Retry only a definite formatting rejection, never an ambiguous send.
+    if (this.#signal?.aborted || Number(error?.status) >= 500
+      || !SLACK_MARKDOWN_REJECTION.includes(error?.providerCode)) throw error;
+    if (SLACK_MARKDOWN_BLOCK_REJECTION.includes(error.providerCode)) {
+      this.#logger?.warn?.(
+        `[dsh-im:slack] Markdown block rejected (${error.providerCode}); retrying markdown_text, length ${chunk.markdown.length}`,
+      );
+      try {
+        const result = await this.#postMarkdown(target, chunk.markdown, 'markdown_text');
+        return typeof result?.ts === 'string' && result.ts ? [result.ts] : [];
+      } catch (retryError) {
+        if (this.#signal?.aborted || Number(retryError?.status) >= 500
+          || retryError?.providerCode !== 'invalid_markdown') throw retryError;
+        error = retryError;
+      }
+    }
+    this.#logger?.warn?.(
+      `[dsh-im:slack] Markdown rejected (${error.providerCode}); sending this chunk as literal text, length ${chunk.plain?.length ?? 0}`,
+    );
+    if (!chunk.plain) return [];
+    const result = await this.#postMarkdown(target, chunk.plain, 'literal');
+    return typeof result?.ts === 'string' && result.ts ? [result.ts] : [];
   }
 
   async sendText(target, text) {
@@ -362,21 +462,11 @@ export class SlackBotClient {
     for (const chunk of chunkMarkdownParts(block.text, SLACK_STREAM_CHUNK_LIMIT)) {
       this.#signal?.throwIfAborted();
       try {
-        const result = await this.#api.postMessage({
-          channelId: target.channelId, threadTs: target.threadTs,
-          text: chunk.markdown, format: 'markdown', signal: this.#signal,
-        });
+        const result = await this.#postMarkdown(target, chunk.markdown, 'markdown');
         if (typeof result?.ts === 'string' && result.ts) providerMessageIds.push(result.ts);
       } catch (error) {
-        // Retry only a definite formatting rejection, never an ambiguous send.
-        if (this.#signal?.aborted || Number(error?.status) >= 500
-          || !['invalid_blocks', 'invalid_blocks_format', 'invalid_markdown']
-            .includes(error?.providerCode)) throw error;
-        this.#logger?.warn?.('[dsh-im:slack] Markdown rejected; sending this chunk as text');
-        if (chunk.plain) {
-          const result = await this.sendText(target, chunk.plain);
-          providerMessageIds.push(...result.providerMessageIds);
-        }
+        const delivered = await this.#recoverRejectedMarkdown(target, chunk, error);
+        providerMessageIds.push(...delivered);
       }
     }
     return { providerMessageIds };
@@ -443,6 +533,8 @@ export class SlackRuntime {
   #contextEnhancement;
   #groupHistory;
   #accessPolicy;
+  #botMessageAccess;
+  #selfBotId = '';
   #logger;
   #diagnostics;
   #replyTimeoutMs;
@@ -470,6 +562,7 @@ export class SlackRuntime {
     contextEnhancement,
     groupHistory,
     accessPolicy,
+    botMessageAccess = () => EMPTY_SLACK_BOT_MESSAGE_ACCESS,
     logger = console,
     replyTimeoutMs = 600_000,
     connectTimeoutMs = 20_000,
@@ -480,6 +573,9 @@ export class SlackRuntime {
       throw new TypeError('SlackRuntime requires config, both tokens, Harness, and state');
     }
     if (typeof createWebSocket !== 'function') throw new TypeError('SlackRuntime requires WebSocket');
+    if (typeof botMessageAccess !== 'function') {
+      throw new TypeError('SlackRuntime requires a bot message access provider');
+    }
     this.#config = config;
     this.#botToken = botToken;
     this.#appToken = appToken;
@@ -488,6 +584,7 @@ export class SlackRuntime {
     this.#contextEnhancement = contextEnhancement;
     this.#groupHistory = groupHistory;
     this.#accessPolicy = accessPolicy;
+    this.#botMessageAccess = botMessageAccess;
     this.#logger = logger; this.#diagnostics = createConnectionDiagnostics({ channel: 'slack', logger });
     this.#replyTimeoutMs = replyTimeoutMs;
     this.#connectTimeoutMs = connectTimeoutMs;
@@ -571,6 +668,7 @@ export class SlackRuntime {
       if (`${identity?.team_id}:${identity?.user_id}` !== this.#config.platformId) {
         throw new Error('Slack Bot Token identity does not match the saved bot');
       }
+      this.#selfBotId = typeof identity?.bot_id === 'string' ? identity.bot_id : '';
       const client = new SlackBotClient({ api, signal: controller.signal, logger: this.#logger });
       this.#bridge = new SlackHarnessBridge({
         bot: client,
@@ -667,6 +765,9 @@ export class SlackRuntime {
           loadFileStream: (url, options) => this.#api.downloadFileStream({ url, ...options }),
           loadFileInfo: (fileId, options) => this.#api.fileInfo({ fileId, ...options }),
           loadReply: (options) => this.#api.getMessage(options),
+          botMessageAccess: resolveBotMessageAccess(this.#botMessageAccess),
+          selfBotId: this.#selfBotId,
+          selfAppId: this.#appId ?? '',
         });
         const bridge = this.#bridge;
         if (message && bridge) {
@@ -740,6 +841,7 @@ export class SlackRuntime {
     this.#bridge = null;
     this.#api = null;
     this.#appId = null;
+    this.#selfBotId = '';
     try {
       if (socket && socket.readyState < 2) socket.close(1000, 'Plugin stopped');
     } catch (error) {

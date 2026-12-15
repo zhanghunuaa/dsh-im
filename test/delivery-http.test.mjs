@@ -195,6 +195,7 @@ test('delivery HTTP installs one exact WebServer route with Cordis lifecycle own
   assert.equal(registrations.length, 1);
   assert.equal(registrations[0].kind, 'exact');
   assert.equal(registrations[0].path, DELIVERY_HTTP_PATH);
+  assert.equal(registrations[0].auth, 'anonymous');
   assert.equal(typeof registrations[0].handler, 'function');
 });
 

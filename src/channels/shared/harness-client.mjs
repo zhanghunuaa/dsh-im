@@ -6,6 +6,7 @@ import { isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { adoptRegisteredWorkspaceSession } from './harness-session-binding.mjs';
+import { guardAssistantText } from './assistant-text-guard.mjs';
 import { sameWorkspacePath } from './default-workspace.mjs';
 import {
   appendInboundFilesToPrompt,
@@ -26,6 +27,8 @@ import { t } from './i18n.mjs';
 import { watchHarnessMux } from './harness-mux.mjs';
 import { extractConnectionEvidence, messageDiagnosticError } from './connection-error.mjs';
 import { PromptFailureTracker } from './prompt-failure-tracker.mjs';
+import { allowsReplyContent, normalizeReplyContent } from './reply-content.mjs';
+import { isSessionLogCorrupt, isSessionNotFound } from './session-error.mjs';
 
 // Every channel plugin runs in the same Host process. Sharing ownership by
 // Host identity (or an explicitly configured HTTP origin) prevents clients
@@ -167,6 +170,23 @@ export function consumeDshImInputOrigin(scope, rpcId) {
   const origins = interactionRegistry(scope).imInputOrigins;
   pruneImInputOrigins(origins);
   return origins.delete(rpcId);
+}
+
+/**
+ * Whether a dsh-im prompt id is registered, without claiming it.
+ *
+ * An observer such as the Session sync coordinator must be able to ask "did a
+ * messenger start this turn?" without taking the id away from the channel that
+ * still owns it. The entry lives until its TTL or the size cap evicts it, so a
+ * repeated question keeps answering the same way, while the one-shot
+ * `consumeDshImInputOrigin` stays the only way to claim it.
+ */
+export function isDshImInputOrigin(scope, rpcId) {
+  if (!scope || !['object', 'function', 'string'].includes(typeof scope)
+    || typeof rpcId !== 'string' || !rpcId) return false;
+  const origins = interactionRegistry(scope).imInputOrigins;
+  pruneImInputOrigins(origins);
+  return origins.has(rpcId);
 }
 
 // A Host RPC may not accept cancellation itself. Bound the caller's wait
@@ -442,8 +462,10 @@ export class AssistantTextAccumulator {
   }
 
   get text() {
-    if (this.#steps.size === 0) return this.#legacyText;
-    return [...this.#steps.entries()]
+    // Inspect the assembled snapshot so a tag split across deltas cannot
+    // bypass the guard. Keep the raw parts for later canonical corrections.
+    if (this.#steps.size === 0) return guardAssistantText(this.#legacyText);
+    const text = [...this.#steps.entries()]
       .sort(([left], [right]) => left - right)
       .map(([, parts]) => [...parts.entries()]
         .sort(([left], [right]) => left - right)
@@ -452,6 +474,7 @@ export class AssistantTextAccumulator {
         .trim())
       .filter(Boolean)
       .join('\n\n');
+    return guardAssistantText(text);
   }
 }
 
@@ -469,6 +492,48 @@ export function accumulateFinalAssistantText(accumulator, event) {
     if (!text || content.some((part) => part?.type === 'tool-call')) accumulator.clear();
     else accumulator.setCanonical(event.data.step, text);
   }
+}
+
+/**
+ * The switch that owns a progress update. Text updates are the assistant's own
+ * prose, tool traffic is the step itself, and reasoning is the trace; anything
+ * else (turn boundaries) is always delivered because the consumer needs it to
+ * end the turn correctly.
+ */
+function replyContentKindOf(update) {
+  switch (update?.type) {
+    case 'tool':
+    case 'tool-result':
+    case 'status':
+      return 'tools';
+    case 'reasoning':
+      return 'thinking';
+    case 'assistant-message':
+    case 'text':
+      return 'narration';
+    default:
+      return null;
+  }
+}
+
+function allowsUpdate(replyContent, update) {
+  const kind = replyContentKindOf(update);
+  return kind === null || allowsReplyContent(replyContent, kind);
+}
+
+/**
+ * The updates a channel may forward for this batch.
+ *
+ * The bot's switches are applied before the `latest` reduction: a hidden
+ * update must not take the single slot and swallow an allowed update that
+ * arrived in the same poll.
+ */
+export function selectProgressUpdates(updates, { mode = 'latest', replyContent } = {}) {
+  const allowed = updates.filter((update) => allowsUpdate(replyContent, update));
+  if (mode === 'all' || mode === 'live') return allowed;
+  return allowed
+    .filter((update) => update.type !== 'assistant-message' && update.type !== 'reasoning')
+    .slice(-1);
 }
 
 function nonEmptyText(value) {
@@ -575,7 +640,8 @@ export function harnessToolCallFromEvent(event) {
   if (event?.type === 'tool/call' && typeof data?.callId === 'string') {
     return { callId: data.callId, name: data.name, arguments: data.arguments };
   }
-  if (event?.type === 'tool/code-dispatch-start' && typeof data?.subCallId === 'string') {
+  if ((event?.type === 'tool/ptc-dispatch-start' || event?.type === 'tool/code-dispatch-start')
+    && typeof data?.subCallId === 'string') {
     let argumentsText;
     try { argumentsText = JSON.stringify(data.arguments); } catch { /* Unserializable details cannot be approved. */ }
     return { callId: data.subCallId, name: data.name, arguments: argumentsText };
@@ -594,6 +660,7 @@ export class HarnessReplyTracker {
   #latestText = '';
   #finished = false;
   #reason = null;
+  #hasToolActivity = false;
   #toolNames = new Map();
   #lastToolName = null;
   #transientSeqs = new Set();
@@ -627,6 +694,10 @@ export class HarnessReplyTracker {
 
   get finalAnswer() {
     return this.#finalAssistantText ? this.#finalAssistantText.text : this.answer;
+  }
+
+  get hasToolActivity() {
+    return this.#hasToolActivity;
   }
 
   get reason() {
@@ -761,6 +832,15 @@ export class HarnessReplyTracker {
       }
       if (event.data?.turn !== this.#targetTurn) continue;
 
+      // Record work before progress filters can hide it. Some histories retain
+      // just the canonical call, its dispatch, or its result.
+      if (!this.#hasToolActivity) {
+        const content = event.type === 'assistant/message' && event.data.message?.content;
+        this.#hasToolActivity = event.type === 'tool/call' || event.type === 'tool/result'
+          || event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/code-dispatch-start'
+          || (Array.isArray(content) && content.some((part) => part?.type === 'tool-call'));
+      }
+
       if (this.#finalAssistantText) accumulateFinalAssistantText(this.#finalAssistantText, event);
 
       if (event.type === 'assistant/chunk' && event.data?.chunk?.type === 'text-delta') {
@@ -781,7 +861,7 @@ export class HarnessReplyTracker {
           pushUpdate({
             type: 'assistant-message',
             step,
-            text,
+            text: guardAssistantText(text),
             ...(live ? { turn: this.#targetTurn } : {}),
           });
         }
@@ -889,6 +969,25 @@ export class HarnessTransportError extends Error {
     this.method = method;
     if (Number.isInteger(status)) this.status = status;
   }
+}
+
+// The Host can enqueue the prompt and then fail to return its receipt (#669).
+// Explicit rejections (permissions, invalid input, model, etc.) stay on their
+// existing paths. Never retry the write to resolve an ambiguous submission.
+function isUncertainSessionRpc(error, method) {
+  if (error?.method !== method) return false;
+  if (error instanceof HarnessRpcError) {
+    // Older Hosts can also wrap exceptions thrown after agent.followup()
+    // as "prompt rejected". Other agent-busy errors are explicit refusals.
+    if (error.code === 'session/agent-busy') {
+      return method === 'session.prompt' && /^session\.prompt: prompt rejected(?::|$)/u.test(error.message);
+    }
+    return ['internal', 'gateway/internal', 'gateway/result-invalid'].includes(error.code)
+      && !isSessionLogCorrupt(error);
+  }
+  return error instanceof HarnessTransportError
+    && (['harness-timeout', 'harness-connect-failed', 'harness-response-invalid'].includes(error.code)
+      || (error.code === 'harness-http-failed' && error.status >= 500));
 }
 
 export class HarnessHealthError extends Error {
@@ -1177,6 +1276,33 @@ export class HarnessClient {
     return workspaceEntries(await this.rpc('workspace.list', {}, 30_000, options));
   }
 
+  /**
+   * Hide one known Session from the Workspace grouping surfaces. Archiving is a
+   * Harness capability: this only carries the request, so an older Host that
+   * does not expose it fails loudly instead of silently doing nothing.
+   *
+   * @param {string} sessionId - Session to archive.
+   * @param {object} [options] - `stopActivity` lets the Host stop running work.
+   */
+  async archiveWorkspaceSession(sessionId, options = {}) {
+    const { stopActivity = false, ...rpcOptions } = options;
+    await this.ensureRunning(rpcOptions);
+    const value = await this.rpc('workspace.archiveSession', {
+      sessionId,
+      ...(stopActivity === true ? { stopActivity: true } : {}),
+    }, 30_000, rpcOptions);
+    if (value === null || typeof value !== 'object') {
+      throw new Error('Harness returned an invalid response for workspace.archiveSession');
+    }
+    const archivedSessionIds = value.archivedSessionIds;
+    if (archivedSessionIds !== undefined
+      && (!Array.isArray(archivedSessionIds)
+        || archivedSessionIds.some((id) => typeof id !== 'string' || !id))) {
+      throw new Error('Harness returned invalid archived ids for workspace.archiveSession');
+    }
+    return { archivedSessionIds: archivedSessionIds ?? null };
+  }
+
   async listWorkspaceSessions(workspacePath, options = {}) {
     await this.ensureRunning(options);
     const workspaceList = await this.rpc('workspace.list', {}, 30_000, options);
@@ -1344,6 +1470,14 @@ export class HarnessClient {
     return created.workspace.workspaceId;
   }
 
+  /**
+   * This client can name a Session up front (`session.create` accepts `sessionId`),
+   * which lets a caller bind a conversation before prompt assembly runs.
+   */
+  get canChooseSessionId() {
+    return true;
+  }
+
   async createSession(options = {}) {
     const { agentPreset: requestedPreset, ...rpcOptions } = options;
     const workspace = rpcOptions.workspace ?? this.#workspace;
@@ -1355,6 +1489,11 @@ export class HarnessClient {
       : { workspaceId: await this.workspaceId(rpcOptions) };
     const agentPreset = requestedPreset !== undefined ? requestedPreset : this.#agentPreset;
     if (agentPreset != null) payload.agentPreset = agentPreset;
+    // The caller may name the Session: it then knows the identity before the
+    // Session exists, which is the only way prompt assembly can see it.
+    if (typeof options.sessionId === 'string' && options.sessionId !== '') {
+      payload.sessionId = options.sessionId;
+    }
     const created = await this.rpc('session.create', payload, 30_000, rpcOptions);
     if (typeof created?.sessionId !== 'string' || !created.sessionId) {
       throw new HarnessTransportError('harness-response-invalid', 'session.create');
@@ -1366,6 +1505,31 @@ export class HarnessClient {
     if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
     if (typeof title !== 'string' || !title.trim()) throw new TypeError('session title is required');
     return this.rpc('session.rename', { sessionId, title }, 30_000, options);
+  }
+
+  /**
+   * Branch a Session at the latest completed turn (or atSeq when given). The
+   * Host answers with the child session id; a Session with no completed turn is
+   * reported as fork-unavailable. Throws harness-api-not-found when the Host
+   * has no session.fork primitive.
+   */
+  async forkSession(sessionId, options = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
+    const { atSeq, timeoutMs = 30_000, ...rpcOptions } = options;
+    return this.rpc('session.fork', {
+      sessionId,
+      ...(atSeq === undefined ? {} : { atSeq }),
+    }, timeoutMs, rpcOptions);
+  }
+
+  /**
+   * Whether the connected Host can fork sessions. With the host-api transport
+   * this is the facade's sessions.fork member; the http transport reaches the
+   * Host endpoint directly, so a missing member here is not observable.
+   */
+  supportsSessionFork() {
+    if (this.#apiProxy) return typeof this.#apiProxy?.sessions?.fork === 'function';
+    return true;
   }
 
   async executeCommand(sessionId, line, options = {}) {
@@ -1409,9 +1573,15 @@ export class HarnessClient {
   }
 
   // A diagnostic recheck must not hide the original failure or cancellation.
-  async #confirmedArchiveError(sessionId, options, cause) {
+  async #confirmedSessionError(sessionId, options, cause) {
     try {
       if (await this.#isSessionArchived(sessionId, options)) return sessionArchivedError(sessionId, cause);
+      if (isSessionLogCorrupt(cause)) {
+        return Object.assign(new Error('Stored Session log is unreadable', { cause }), {
+          code: 'session-unreadable', method: cause.method,
+          details: { reason: 'session-log-corrupt' },
+        });
+      }
     } catch (error) {
       if (options?.signal?.aborted) throw options.signal.reason ?? error;
     }
@@ -1424,11 +1594,51 @@ export class HarnessClient {
     } catch (error) {
       if (options?.signal?.aborted) throw options.signal.reason ?? error;
       if (error instanceof HarnessRpcError
-        && ['internal', 'gateway/internal', 'session-not-found', 'session/not-found'].includes(error.code)) {
-        throw await this.#confirmedArchiveError(payload.sessionId, { signal: options?.signal }, error) ?? error;
+        && (['internal', 'gateway/internal'].includes(error.code) || isSessionNotFound(error.code))) {
+        throw await this.#confirmedSessionError(payload.sessionId, { signal: options?.signal }, error) ?? error;
       }
       throw error;
     }
+  }
+
+  // Only a durable receipt for this exact input establishes acceptance. Keep
+  // the confirming page: it may already contain the entire completed turn.
+  async #confirmPromptSubmit(sessionId, promptRpcId, { signal } = {}) {
+    // Share one normal history RPC budget across probes. A large Session may
+    // need most of it for one read, and a stalled Host cannot cost five times it.
+    const deadline = performance.now() + 30_000;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (attempt) {
+        if (performance.now() + 2_000 >= deadline) break;
+        await sleep(2_000, signal);
+      }
+      signal?.throwIfAborted();
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) break;
+      try {
+        const history = await this.rpc('session.history', {
+          sessionId,
+          maxMessages: 50,
+        }, remaining, { signal });
+        signal?.throwIfAborted();
+        const confirmed = (history?.events ?? []).some((entry) => {
+          const event = entry?.event ?? entry;
+          if (event?.type === 'user/message') return event.data?.source?.rpcId === promptRpcId;
+          return event?.type === 'agent/inbox/spliced'
+            && Array.isArray(event.data?.inserted)
+            && event.data.inserted.some((message) => message?.source?.rpcId === promptRpcId);
+        });
+        if (confirmed) return history;
+      } catch {
+        // An unavailable ledger must not replace the original submission error.
+        signal?.throwIfAborted();
+      }
+    }
+    return null;
+  }
+
+  async isSessionArchived(sessionId, options = {}) {
+    return this.#isSessionArchived(sessionId, options);
   }
 
   async sessionExists(sessionId, options = {}) {
@@ -1440,7 +1650,7 @@ export class HarnessClient {
       return true;
     } catch (error) {
       if (error.code === 'session-archived') return true;
-      if (error instanceof HarnessRpcError && error.code === 'session-not-found') return false;
+      if (error instanceof HarnessRpcError && isSessionNotFound(error.code)) return false;
       throw error;
     }
   }
@@ -1614,7 +1824,7 @@ export class HarnessClient {
       );
       this.#consumeInteractionOwnerships(sessionId, history.events ?? []);
     } catch (error) {
-      if (!(error instanceof HarnessRpcError) || error.code !== 'session-not-found') throw error;
+      if (!(error instanceof HarnessRpcError) || !isSessionNotFound(error.code)) throw error;
       for (const ownership of candidates) {
         ownership.active = false;
         ownership.completed = true;
@@ -1685,7 +1895,7 @@ export class HarnessClient {
       if (this.#activeControlOwnership(sessionId, control) === ownership) {
         ownership.stopRequested = false;
       }
-      if (error instanceof HarnessRpcError && error.code === 'session-not-found') return false;
+      if (error instanceof HarnessRpcError && isSessionNotFound(error.code)) return false;
       throw error;
     }
   }
@@ -1822,7 +2032,45 @@ export class HarnessClient {
     }
   }
 
-  async #ask(sessionId, prompt, options, diagnostic) {
+  /** Follow a prompt DS Bot carried to another Session, without submitting it again. */
+  async waitForTransferredReply(sessionId, { promptRpcId, ...options } = {}) {
+    if (typeof promptRpcId !== 'string' || !promptRpcId) {
+      throw new TypeError('Transferred prompt identity is required');
+    }
+    const diagnostic = { stage: 'reply.wait', submissionState: 'accepted', sessionId, promptRpcId };
+    try {
+      return await this.#ask(sessionId, null, options, diagnostic, promptRpcId);
+    } catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      // Preflight failures must retain the accepted input's identity too. A
+      // fresh part may itself have rolled over before its watcher was opened.
+      error.promptAccepted = true;
+      error.details = { sessionId, promptRpcId, baselineSeq: -1, ...error.details };
+      throw messageDiagnosticError(error, diagnostic);
+    }
+  }
+
+  async #replyHistory(sessionId, afterSeq, transferred, signal) {
+    const events = [];
+    let beforeSeq;
+    for (let page = 0; page < 20; page += 1) {
+      signal?.throwIfAborted();
+      const history = await this.#sessionRpc('session.history', {
+        sessionId, maxMessages: 50,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      }, 30_000, { signal });
+      signal?.throwIfAborted();
+      events.push(...(history.events ?? []));
+      const oldest = Math.min(...(history.events ?? []).map((entry) => (entry.event ?? entry).seq));
+      if (!transferred || !history.hasMore || oldest <= afterSeq + 1) return { events };
+      if (!Number.isSafeInteger(oldest) || oldest === beforeSeq) break;
+      beforeSeq = oldest;
+    }
+    // Do not attribute or complete a turn from an incomplete replay window.
+    return { events: [] };
+  }
+
+  async #ask(sessionId, prompt, options, diagnostic, transferredPromptRpcId = null) {
     const timeoutMs = options.timeoutMs ?? 600_000;
     const signal = options.signal;
     const onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : null;
@@ -1832,6 +2080,9 @@ export class HarnessClient {
     // Reasoning updates only exist for consumers that opt in (thinking-trace
     // mode); default ask() consumers keep the pre-thinking-traces stream.
     const reasoning = options.reasoning === true;
+    // Per-bot content switches: a bot may hide the assistant's process prose,
+    // its tool traffic or the reasoning trace while still receiving the answer.
+    const replyContent = normalizeReplyContent(options.replyContent);
     const onArtifact = typeof options.onArtifact === 'function' ? options.onArtifact : null;
     const onInteraction = typeof options.onInteraction === 'function'
       ? options.onInteraction
@@ -1840,22 +2091,27 @@ export class HarnessClient {
       ? options.onInteractionResolved
       : undefined;
     const control = normalizeControl(options.control);
-    const inboundFiles = Array.isArray(options.files) ? options.files.filter(Boolean) : [];
-    const inboundImages = Array.isArray(options.images) ? options.images.filter(Boolean) : [];
+    const inboundFiles = !transferredPromptRpcId && Array.isArray(options.files) ? options.files.filter(Boolean) : [];
+    const inboundImages = !transferredPromptRpcId && Array.isArray(options.images) ? options.images.filter(Boolean) : [];
     await this.ensureRunning({ signal });
     if (await this.#isSessionArchived(sessionId, { signal })) throw sessionArchivedError(sessionId);
-    const before = await this.#sessionRpc(
+    const before = transferredPromptRpcId ? { events: [] } : await this.#sessionRpc(
       'session.history',
       { sessionId, maxMessages: 1 },
       30_000,
       { signal },
     );
     const baselineSeq = Math.max(-1, ...(before.events ?? []).map(({ event }) => event.seq ?? -1));
-    const promptRpcId = `${this.#rpcIdPrefix}-${randomUUID()}`;
+    const promptRpcId = transferredPromptRpcId ?? `${this.#rpcIdPrefix}-${randomUUID()}`;
     diagnostic.promptRpcId = promptRpcId;
     const releasePromptInputOrigin = registerImInputOrigin(this.#interactionRegistry, promptRpcId);
     const tracker = new HarnessReplyTracker({
-      promptRpcId, afterSeq: baselineSeq, reasoning, finalAnswerOnly: options.finalAnswerOnly,
+      promptRpcId,
+      afterSeq: baselineSeq,
+      reasoning,
+      // Hiding the assistant's process prose also means the delivered answer
+      // must not carry it: keep only the text after the last tool call.
+      finalAnswerOnly: options.finalAnswerOnly === true || replyContent.narration === false,
     });
     let checkedBlockedSeq = baselineSeq;
     let lastProgressAt = Date.now();
@@ -1870,11 +2126,10 @@ export class HarnessClient {
       lastPollSeq = tracker.lastSeq;
       if (seqAdvanced) lastProgressAt = Date.now();
       if (!onUpdate) return progressTail;
-      const visibleUpdates = progressMode === 'all' || progressMode === 'live'
-        ? updates
-        : updates
-            .filter((update) => update.type !== 'assistant-message' && update.type !== 'reasoning')
-            .slice(-1);
+      const visibleUpdates = selectProgressUpdates(updates, {
+        mode: progressMode,
+        replyContent,
+      });
       for (const update of visibleUpdates) {
         progressTail = progressTail
           .then(() => onUpdate(update))
@@ -1927,15 +2182,20 @@ export class HarnessClient {
     let artifactsDelivered = false;
     let deliveredArtifactCount = 0;
     let artifactHandoffError = null;
-    const stagedBatches = [];
-    let promptAccepted = false;
+    const stagedBatches = options.handoffResources?.stagedBatches ?? [];
+    let confirmedHistory = null;
+    let promptAccepted = Boolean(transferredPromptRpcId);
     let turnFinished = false;
+    let handedOff = false;
 
     const deliverArtifacts = async () => {
       if (!onArtifact || artifactsDelivered || tracker.turn === null) {
         return deliveredArtifactCount;
       }
       artifactsDelivered = true;
+      // Files the host `present` tool recorded live on the Session, not in the
+      // registry: adopt them before claiming, or they are dropped silently.
+      await outboundArtifactRegistry.adoptionsSettled(sessionId, tracker.turn);
       const artifacts = outboundArtifactRegistry.take(sessionId, tracker.turn, { signal });
       for (const artifact of artifacts) {
         try {
@@ -2020,67 +2280,75 @@ export class HarnessClient {
           }),
         ]);
       }
-      diagnostic.stage = 'prompt.prepare';
-      const content = typeof prompt === 'string'
-        ? [{ type: 'text', text: prompt }]
-        : prompt;
-      if (!Array.isArray(content) || content.length === 0) {
-        throw new TypeError('Harness prompt content is required');
-      }
-      // Publish the guidance the channel's own captured settings produced, so
-      // the Host materializes it once per Session as prompt context instead of
-      // per user message. It is passed in and never parsed back out of
-      // `content`: the prompt also carries whatever the user typed, and a
-      // message that merely looks like a guidance block is not configuration.
+      // Restore the channel's trusted guidance in a fresh part too; never
+      // derive it from the forwarded message's content.
       imSourceGuidance.publish(sessionId, options.sourceGuidance);
-      const timeZoneFields = clientTimeZoneFields();
-      const sendPrompt = (promptContent) => {
-        diagnostic.stage = 'prompt.submit';
-        diagnostic.submissionState = 'unknown';
-        return this.#sessionRpc('session.prompt', {
-          sessionId,
-          mode: 'queue',
-          content: promptContent,
-          ...timeZoneFields,
-        }, 30_000, { rpcId: promptRpcId, signal });
-      };
-      try {
-        await sendPrompt(content);
-      } catch (error) {
-        // The Host refuses image blocks for a non-vision model before any
-        // durable user message exists. Re-deliver the same bytes the way
-        // ordinary uploads (zip, documents) already travel — staged into the
-        // Session workspace and named in a text manifest — then retry once
-        // with a text-only prompt. The retry reuses promptRpcId so reply
-        // tracking, control and interaction ownership stay bound to this ask.
-        const originalsStaged = inboundImages.length > 0 && isImageAdmissionRejection(error)
-          && content.some((part) => part.type === 'image');
-        const imageSources = !originalsStaged && isModelImageRejection(error)
-          ? imageFileSourcesFromContent(content) : [];
-        if (!originalsStaged && imageSources.length === 0) throw error;
-        if (!originalsStaged) {
-          let stagedImages;
-          try {
-            stagedImages = await this.#stageWorkspaceFiles(sessionId, imageSources, signal);
-          } catch (stagingError) {
-            if (signal?.aborted) throw signal.reason ?? stagingError;
-            console.warn(
-              '[dsh-im] unable to restage rejected images as workspace files:',
-              this.#logPrefix,
-              stagingError?.message ?? String(stagingError),
-            );
-            throw error;
-          }
-          stagedBatches.push(stagedImages);
+      if (!transferredPromptRpcId) {
+        diagnostic.stage = 'prompt.prepare';
+        const content = typeof prompt === 'string'
+          ? [{ type: 'text', text: prompt }]
+          : prompt;
+        if (!Array.isArray(content) || content.length === 0) {
+          throw new TypeError('Harness prompt content is required');
         }
-        const baseContent = typeof basePrompt === 'string'
-          ? [{ type: 'text', text: basePrompt }]
-          : basePrompt;
-        const fallbackPrompt = appendInboundFilesToPrompt([
-          ...contentWithoutImages(baseContent),
-          { type: 'text', text: t(isModelImageRejection(error) ? IMAGE_FILE_FALLBACK_PROMPT : IMAGE_HOST_LIMIT_FALLBACK_PROMPT) },
-        ], { files: stagedBatches.flatMap((batch) => batch?.files ?? []) });
-        await sendPrompt(fallbackPrompt);
+        const timeZoneFields = clientTimeZoneFields();
+        const submitPrompt = async (promptContent) => {
+          diagnostic.stage = 'prompt.submit';
+          diagnostic.submissionState = 'unknown';
+          try {
+            await this.#sessionRpc('session.prompt', {
+              sessionId,
+              mode: 'queue',
+              content: promptContent,
+              ...timeZoneFields,
+            }, 30_000, { rpcId: promptRpcId, signal });
+            return null;
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (!isUncertainSessionRpc(error, 'session.prompt')) throw error;
+            const history = await this.#confirmPromptSubmit(sessionId, promptRpcId, { signal });
+            if (!history) throw error;
+            return history;
+          }
+        };
+        try {
+          confirmedHistory = await submitPrompt(content);
+        } catch (error) {
+          // The Host refuses image blocks for a non-vision model before any
+          // durable user message exists. Re-deliver the same bytes the way
+          // ordinary uploads (zip, documents) already travel — staged into the
+          // Session workspace and named in a text manifest — then retry once
+          // with a text-only prompt. The retry reuses promptRpcId so reply
+          // tracking, control and interaction ownership stay bound to this ask.
+          const originalsStaged = inboundImages.length > 0 && isImageAdmissionRejection(error)
+            && content.some((part) => part.type === 'image');
+          const imageSources = !originalsStaged && isModelImageRejection(error)
+            ? imageFileSourcesFromContent(content) : [];
+          if (!originalsStaged && imageSources.length === 0) throw error;
+          if (!originalsStaged) {
+            let stagedImages;
+            try {
+              stagedImages = await this.#stageWorkspaceFiles(sessionId, imageSources, signal);
+            } catch (stagingError) {
+              if (signal?.aborted) throw signal.reason ?? stagingError;
+              console.warn(
+                '[dsh-im] unable to restage rejected images as workspace files:',
+                this.#logPrefix,
+                stagingError?.message ?? String(stagingError),
+              );
+              throw error;
+            }
+            stagedBatches.push(stagedImages);
+          }
+          const baseContent = typeof basePrompt === 'string'
+            ? [{ type: 'text', text: basePrompt }]
+            : basePrompt;
+          const fallbackPrompt = appendInboundFilesToPrompt([
+            ...contentWithoutImages(baseContent),
+            { type: 'text', text: t(isModelImageRejection(error) ? IMAGE_FILE_FALLBACK_PROMPT : IMAGE_HOST_LIMIT_FALLBACK_PROMPT) },
+          ], { files: stagedBatches.flatMap((batch) => batch?.files ?? []) });
+          confirmedHistory = await submitPrompt(fallbackPrompt);
+        }
       }
       promptAccepted = true;
       diagnostic.submissionState = 'accepted';
@@ -2092,14 +2360,26 @@ export class HarnessClient {
         // confirm the Session is still running before renewing the wait.
         // Interaction ownership is intentionally not a liveness signal: it stays
         // active until turn/end and can therefore outlive a stalled turn.
+        let failedReads = 0;
         while (true) {
-          await sleep(300, signal);
-          const history = await this.#sessionRpc(
-            'session.history',
-            { sessionId, maxMessages: 50 },
-            30_000,
-            { signal },
-          );
+          if (!confirmedHistory) await sleep(300, signal);
+          signal?.throwIfAborted();
+          options.assertCurrent?.();
+          let history;
+          try {
+            history = confirmedHistory
+              ?? await this.#replyHistory(sessionId, tracker.lastSeq, Boolean(transferredPromptRpcId), signal);
+            confirmedHistory = null;
+            failedReads = 0;
+          } catch (error) {
+            // Keep the durable cursor on a transient error. Retry only the read.
+            signal?.throwIfAborted();
+            failedReads += 1;
+            if (failedReads >= 3 || ownership?.stopRequested
+              || !isUncertainSessionRpc(error, 'session.history')) throw error;
+            continue;
+          }
+          options.assertCurrent?.();
           const wasActive = ownership?.active === true;
           if (ownership) {
             this.#consumeInteractionOwnerships(sessionId, history.events ?? []);
@@ -2111,7 +2391,7 @@ export class HarnessClient {
             if (!ownership?.stopRequested && !harnessTurnSucceeded(tracker.reason)) {
               const failure = harnessTurnError(tracker.reason);
               if (failure.code === 'turn-blocked') {
-                throw await this.#confirmedArchiveError(sessionId, { signal }, failure) ?? failure;
+                throw await this.#confirmedSessionError(sessionId, { signal }, failure) ?? failure;
               }
               throw failure;
             }
@@ -2125,12 +2405,11 @@ export class HarnessClient {
             if (artifactCount > 0) return '';
             if (ownership?.stopRequested) throw turnStoppedError();
             if (artifactHandoffError) throw artifactHandoffError;
-            // A completed turn can do all its work through tools without text.
-            // Missing end reasons retain the existing empty-reply failure.
-            if (tracker.reason != null && harnessTurnSucceeded(tracker.reason)) {
-              return t('本轮处理已结束，没有文本回复。');
-            }
-            throw harnessTurnError(tracker.reason);
+            if (tracker.reason == null) throw harnessTurnError(tracker.reason);
+            // A tool-only turn may already have had side effects. A completed
+            // reasoning-only turn is empty. Neither is safe to resubmit here.
+            if (tracker.hasToolActivity) return t('本轮处理已结束，没有文本回复。');
+            throw new HarnessTurnError('model-empty-response', { reason: tracker.reason });
           }
 
           if (tracker.turn === null && !ownership?.stopRequested) {
@@ -2145,7 +2424,7 @@ export class HarnessClient {
               .map((event) => event.seq));
             if (blockedSeq > checkedBlockedSeq) {
               checkedBlockedSeq = blockedSeq;
-              const archived = await this.#confirmedArchiveError(sessionId, { signal });
+              const archived = await this.#confirmedSessionError(sessionId, { signal });
               if (archived) throw archived;
             }
           }
@@ -2153,7 +2432,7 @@ export class HarnessClient {
           if (Date.now() - lastProgressAt < timeoutMs) continue;
 
           if (!ownership?.stopRequested) {
-            const archived = await this.#confirmedArchiveError(sessionId, { signal });
+            const archived = await this.#confirmedSessionError(sessionId, { signal });
             if (archived) throw archived;
           }
 
@@ -2176,6 +2455,8 @@ export class HarnessClient {
           throw timeoutError;
         }
       } catch (error) {
+        handedOff = Boolean(options.handoffResources)
+          && ['turn-blocked', 'session-archived'].includes(error.code);
         if (error.code === 'session-archived') {
           error.promptAccepted = promptAccepted;
           error.details = { ...error.details, promptRpcId, baselineSeq, turn: tracker.turn, lastSeq: tracker.lastSeq };
@@ -2196,7 +2477,7 @@ export class HarnessClient {
       }
     } finally {
       releasePromptInputOrigin();
-      if (!promptAccepted || turnFinished) {
+      if (!promptAccepted || (turnFinished && !handedOff)) {
         for (const staged of stagedBatches) {
           try {
             await staged?.cleanup?.();

@@ -1,6 +1,6 @@
 import * as React from 'react';
 
-import { h } from '../../i18n.js';
+import { h, localizeTemplate } from '../../i18n.js';
 import {
   FEISHU_ENDPOINTS,
   FEISHU_REGISTRATION_OPERATIONS,
@@ -141,8 +141,8 @@ export function GroupResponseModeEditor({
   h('p', { className: 'dim-feishuGroupHelp' },
     current === 'mention'
       ? permissionGranted
-        ? '私聊始终响应；群聊仅处理明确 @当前机器人的消息。群消息权限已开通，再次切换无需授权。'
-        : '私聊始终响应；群聊仅处理明确 @当前机器人的消息。也可单独授权采集群消息，保持仅 @ 时回复。'
+        ? '私聊始终响应。群聊中请先 @当前机器人提问。开启话题回复后，可在机器人创建的话题中直接追问。群消息权限已开通。'
+        : '私聊始终响应。群聊中请先 @当前机器人提问。可单独授权接收群消息，在机器人创建的话题中直接追问，群内其他消息仍需 @。'
       : permissionGranted
         ? '已开通“获取群组中所有消息”权限（im:message.group_msg）；机器人会处理群聊中的所有可见消息。'
         : '尚未确认“获取群组中所有消息”权限，请完成飞书授权。'),
@@ -199,7 +199,7 @@ export function MentionTopicReplyEditor({ value = true, disabled = false, onSave
   h('option', { value: 'off' }, '关闭（在会话主窗口回复）'),
   h('option', { value: 'on' }, '开启（自动开启独立飞书话题）')),
   h('p', { className: 'dim-feishuGroupHelp' },
-    '开启后，在群聊或私聊里 @机器人 提问，机器人会在那条消息下新建一个飞书话题并在话题内回答；该话题是一条独立会话，话题里的后续消息都属于同一个会话。只发一个 @机器人（打开菜单）不会新建话题，没有 @机器人 的消息也留在原来的会话里。'),
+    '在群聊或私聊里 @机器人 提问会开启独立话题，后续消息沿用同一会话。群聊中，机器人获得“获取群组中所有消息”权限后，成员可在它创建的话题中直接追问，无需再次 @。只发 @机器人 会打开菜单。'),
   error ? h('p', {
     className: 'dim-feishuGroupError',
     role: 'alert',
@@ -250,14 +250,14 @@ function PermissionFlow({ provision, now, busy, botName, onRetry, onCancel, onCl
 
   return h('section', {
     className: 'dim-feishuGroupAuthorization',
-    'aria-label': `${botName}的飞书授权流程`,
+    'aria-label': localizeTemplate('{bot}的飞书授权流程', { bot: botName }),
   },
   h('div', { className: 'dim-feishuGroupQrColumn' },
     h('div', { className: 'dim-feishuGroupQrFrame' },
       qrSource
         ? h('img', {
             src: qrSource,
-            alt: `用于为${botName}开通群消息权限的一次性授权二维码`,
+            alt: localizeTemplate('用于为{bot}开通群消息权限的一次性授权二维码', { bot: botName }),
           })
         : h('div', { className: 'dim-feishuGroupQrFallback' },
             h(QrPlaceholder), h('span', null, '二维码未就绪，请打开授权链接')),
@@ -267,7 +267,7 @@ function PermissionFlow({ provision, now, busy, botName, onRetry, onCancel, onCl
         : null),
     h('div', {
       className: 'dim-feishuGroupCountdown',
-      'aria-label': expired ? '二维码已失效' : `二维码剩余 ${formatRemaining(remaining)}`,
+      'aria-label': expired ? '二维码已失效' : localizeTemplate('二维码剩余 {remaining}', { remaining: formatRemaining(remaining) }),
     },
     h('span', null, expired ? '等待刷新' : '二维码有效时间'),
     h('strong', null, formatRemaining(remaining)),
@@ -275,7 +275,7 @@ function PermissionFlow({ provision, now, busy, botName, onRetry, onCancel, onCl
       h('span', { style: { width: `${Math.round(progress * 100)}%` } })))),
   h('div', { className: 'dim-feishuGroupAuthorizationCopy' },
     h('span', { className: 'dim-feishuGroupAuthorizationEyebrow' },
-      `正在为「${botName}」开通群消息权限`),
+      localizeTemplate('正在为「{bot}」开通群消息权限', { bot: botName })),
     h('h3', null, expired ? '刷新二维码后继续' : '使用飞书确认群消息权限'),
     h('p', null,
       '扫码会更新现有飞书应用，只增量开通“获取群组中所有消息”权限，不会创建新应用。单独授权采集时保留原来的回复方式；选择响应所有消息时才切换。'),

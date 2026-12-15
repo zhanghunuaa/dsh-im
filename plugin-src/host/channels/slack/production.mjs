@@ -4,6 +4,7 @@ import { unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { SlackConfigStore } from '../../../../src/channels/slack/config-store.mjs';
+import { EMPTY_SLACK_BOT_MESSAGE_ACCESS } from '../../../../src/channels/slack/bot-message-access.mjs';
 import { SlackController } from '../../../../src/channels/slack/slack-controller.mjs';
 import { SlackHarnessClient } from '../../../../src/channels/slack/harness-client.mjs';
 import { SlackRuntime } from '../../../../src/channels/slack/slack-runtime.mjs';
@@ -18,6 +19,7 @@ import { prepareBotWorkspace } from '../../../../src/channels/shared/default-wor
 import { listAgentPresetCatalog } from '../../../../src/channels/shared/agent-preset.mjs';
 import { listModelCatalog } from '../../../../src/channels/shared/model-setting.mjs';
 import { createDeliveryAdapter } from '../../delivery-adapter.mjs';
+import { createAnnouncedStateStore, createBindingAnnouncer } from '../shared/binding-events.mjs';
 import { createTokenConnectionSupervisor } from '../shared/connection-supervisor.mjs';
 import { pluginPaths } from '../shared/production.mjs';
 import { createHarnessCommandExecutor } from '../../harness-command-executor.mjs';
@@ -50,7 +52,7 @@ export async function createProductionController(ctx, config = {}, internals = {
   const { defaultWorkspace, ungroupedWorkspace } = await prepareBotWorkspace(config);
   const WorkspaceStore = internals.WorkspaceStore ?? BotWorkspaceStore;
   const workspaces = internals.workspaces
-    ?? await new WorkspaceStore(paths.workspaces, { defaultWorkspace, ungroupedWorkspace }).load();
+    ?? await new WorkspaceStore(paths.workspaces, { defaultWorkspace, ungroupedWorkspace, groupByAgentPreset: config.groupByAgentPreset }).load();
   const configuredBots = configStore.list();
   await workspaces.reconcile(configuredBots.map((bot) => bot.botId));
   await Promise.all(configuredBots.map((bot) => workspaces.ensure(bot.botId, {
@@ -62,14 +64,29 @@ export async function createProductionController(ctx, config = {}, internals = {
     : configStore;
   const stateStores = new Map();
   const statePath = (botId) => resolve(paths.bots, botId, 'state.json');
-  const stateFor = async (botId) => {
-    let state = stateStores.get(botId);
-    if (!state) {
-      state = await new ResolvedStateStore(statePath(botId)).load();
-      stateStores.set(botId, state);
-    }
-    return state;
-  };
+  /**
+   * Every binding change is announced the moment it is written: a bind before the
+   * Session exists, an unbind when the conversation moves to another session or
+   * its binding is cleared. Listeners run synchronously.
+   */
+  const announcer = createBindingAnnouncer({
+    channel: 'slack',
+    emit: (event, payload) => ctx.emit(event, payload),
+    authorsOf: (botId) => (typeof stateStores.get(botId)?.snapshot === 'function'
+      ? stateStores.get(botId).snapshot()?.authors ?? null
+      : null),
+  });
+  const { stateFor, stateForSync, prime, forget } = createAnnouncedStateStore({
+    announcer,
+    StateStore: ResolvedStateStore,
+    statePath,
+    states: stateStores,
+    logger,
+  });
+  // Warm the per-bot state memo now: the synchronous identity lookup can only
+  // answer from state that is already loaded in this process, and the first prompt
+  // of a session arrives long before any delivery call would load it.
+  await prime(configuredBots.map((bot) => bot.botId));
   const commandExecutor = createHarnessCommandExecutor(ctx, internals.commandExecutor);
   const inboundTtl = internals.inboundTtl ?? getInboundTtlRuntime(ctx, config);
   const inboundTtlService = inboundTtl?.service ?? inboundTtl;
@@ -109,6 +126,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         initialAccessPolicy: initialAccessPolicyFor('slack', botConfig),
       });
       const workspaceScope = createBotWorkspaceScope(harness, {
+        dsBot: config.deliveryService?.dsBot,
         botId, workspaces, state, agentPresetCatalog,
       });
       return new ResolvedRuntime({
@@ -122,6 +140,9 @@ export async function createProductionController(ctx, config = {}, internals = {
         accessPolicy: accessPolicyProvider(workspaces, botId, {
           channel: 'slack', config: botConfig,
         }),
+        // Read on every event so a saved whitelist applies without reconnecting.
+        botMessageAccess: () => configStore.get(botId)?.botMessageAccess
+          ?? EMPTY_SLACK_BOT_MESSAGE_ACCESS,
         replyTimeoutMs: config.replyTimeoutMs ?? 600_000,
         connectTimeoutMs: config.connectTimeoutMs ?? 20_000,
         logger: {
@@ -133,8 +154,8 @@ export async function createProductionController(ctx, config = {}, internals = {
       });
     },
     deleteState: async ({ botId }) => {
-      const state = stateStores.get(botId);
-      stateStores.delete(botId);
+      const state = stateForSync(botId);
+      forget(botId);
       if (state && typeof state.remove === 'function') {
         await state.remove();
       } else {
@@ -147,6 +168,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     },
   });
   const controller = createWorkspaceAwareController(coreController, {
+    harness,
     workspaces,
     stateFor,
     agentPresetCatalog,
@@ -162,8 +184,10 @@ export async function createProductionController(ctx, config = {}, internals = {
   }).start();
   return {
     controller,
-    deliveryAdapter: createDeliveryAdapter({
+    deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'slack', workspaces, coreController, stateFor,
+      // The same store, without the await: it is a memo of already loaded bots.
+      stateForSync,
     }),
     ready: supervisor.ready,
     async close() {

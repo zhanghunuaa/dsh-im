@@ -1,4 +1,5 @@
 import { SET_MESSAGE_MODE_ENDPOINT, validMessageModePayload } from '../../../../src/channels/shared/message-mode.mjs';
+import { SET_REPLY_CONTENT_ENDPOINT, validReplyContentPayload } from './reply-content-rpc.mjs';
 import { createConnectionDiagnostics, diagnosticRpcResult } from '../../../../src/channels/shared/connection-error.mjs';
 import { SET_ALIAS_ENDPOINT, validAliasPayload } from './bot-alias-rpc.mjs';
 import { registerManagementRpc } from '../../../management-rpc.mjs';
@@ -17,6 +18,8 @@ import {
 } from './agent-preset-rpc.mjs';
 import { SET_MODEL_ENDPOINT, validModelPayload } from './model-setting-rpc.mjs';
 import { SET_THINKING_TRACES_ENDPOINT, validThinkingTracesPayload } from './thinking-traces-rpc.mjs';
+import { SET_THINKING_CADENCE_ENDPOINT, validThinkingCadencePayload } from './thinking-cadence-rpc.mjs';
+import { SET_SEND_LIMIT_ENDPOINT, validSendLimitPayload } from './send-limit-rpc.mjs';
 
 export const TOKEN_BOT_ENDPOINTS = Object.freeze({
   status: 'connection.status',
@@ -28,9 +31,12 @@ export const TOKEN_BOT_ENDPOINTS = Object.freeze({
   setAgentPreset: SET_AGENT_PRESET_ENDPOINT,
   setContextEnhancement: SET_CONTEXT_ENHANCEMENT_ENDPOINT,
   setBusyMessageMode: SET_MESSAGE_MODE_ENDPOINT,
+  setReplyContent: SET_REPLY_CONTENT_ENDPOINT,
   setAccessPolicy: SET_ACCESS_POLICY_ENDPOINT,
   setAlias: SET_ALIAS_ENDPOINT,
   setThinkingTraces: SET_THINKING_TRACES_ENDPOINT,
+  setThinkingCadence: SET_THINKING_CADENCE_ENDPOINT,
+  setSendLimit: SET_SEND_LIMIT_ENDPOINT,
 });
 
 const ENDPOINTS = Object.freeze(Object.values(TOKEN_BOT_ENDPOINTS));
@@ -89,6 +95,10 @@ function payloadFailure(endpoint, payload) {
     return validAgentPresetPayload(payload)
       ? null : '请选择 Agent Preset。';
   }
+  if (endpoint === TOKEN_BOT_ENDPOINTS.setReplyContent) {
+    return validReplyContentPayload(payload)
+      ? null : '请选择要投递的回复内容。';
+  }
   if (endpoint === TOKEN_BOT_ENDPOINTS.setBusyMessageMode) {
     return validMessageModePayload(payload)
       ? null : '请提交有效的消息处理方式。';
@@ -108,6 +118,14 @@ function payloadFailure(endpoint, payload) {
   if (endpoint === TOKEN_BOT_ENDPOINTS.setThinkingTraces) {
     return validThinkingTracesPayload(payload)
       ? null : '请提交有效的思考过程留痕设置。';
+  }
+  if (endpoint === TOKEN_BOT_ENDPOINTS.setThinkingCadence) {
+    return validThinkingCadencePayload(payload)
+      ? null : '请提交有效的思考帧节奏设置。';
+  }
+  if (endpoint === TOKEN_BOT_ENDPOINTS.setSendLimit) {
+    return validSendLimitPayload(payload)
+      ? null : '请提交有效的消息发送上限。';
   }
   return 'Unknown bot endpoint.';
 }
@@ -194,6 +212,9 @@ export function createTokenBotRpcHandler(controller, { channel }) {
       } else if (endpoint === TOKEN_BOT_ENDPOINTS.setModel) {
         if (typeof controller.updateModel !== 'function') throw new Error('Model update is unavailable');
         value = await controller.updateModel(payload.botId, payload.model);
+      } else if (endpoint === TOKEN_BOT_ENDPOINTS.setReplyContent) {
+        if (typeof controller.updateReplyContent !== 'function') throw new Error('Reply content update is unavailable');
+        value = await controller.updateReplyContent(payload.botId, payload.replyContent);
       } else if (endpoint === TOKEN_BOT_ENDPOINTS.setBusyMessageMode) {
         if (typeof controller.updateBusyMessageMode !== 'function') throw new Error('Message mode update is unavailable');
         value = await controller.updateBusyMessageMode(payload.botId, payload.busyMessageMode);
@@ -212,6 +233,15 @@ export function createTokenBotRpcHandler(controller, { channel }) {
       } else if (endpoint === TOKEN_BOT_ENDPOINTS.setThinkingTraces) {
         if (typeof controller.setThinkingTraces !== 'function') throw new Error('Thinking traces update is unavailable');
         value = await controller.setThinkingTraces(payload.botId, payload.thinkingTraces);
+      } else if (endpoint === TOKEN_BOT_ENDPOINTS.setThinkingCadence) {
+        if (typeof controller.setThinkingCadence !== 'function') throw new Error('Thinking trace cadence update is unavailable');
+        value = await controller.setThinkingCadence(payload.botId, {
+          thinkingNumbering: payload.thinkingNumbering,
+          thinkingIntervalSeconds: payload.thinkingIntervalSeconds,
+        });
+      } else if (endpoint === TOKEN_BOT_ENDPOINTS.setSendLimit) {
+        if (typeof controller.setSendLimitPerMinute !== 'function') throw new Error('Send limit update is unavailable');
+        value = await controller.setSendLimitPerMinute(payload.botId, payload.sendLimitPerMinute);
       } else {
         value = await controller.deleteBot(payload.botId);
       }
